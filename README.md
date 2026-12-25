@@ -157,6 +157,24 @@ The Amazon provider speaks **TVSS** (TV Shopping Service) — the internal API b
 
 **Search** uses Amazon's mobile search for ASIN discovery and ranking, then enriches results through TVSS for structured data.
 
+### Rakuten Ichiba Provider
+
+The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` / `mobileapp-gateway.rakuten.co.jp`) and Checkout JSON UI-API (`(ui-api|sp).cart.step.rakuten.co.jp`).
+
+```
+┌──────────┐   RIAM OIDC + PKCE + DPoP   ┌─────────────────────────────┐
+│          │ ◄─────────────────────────► │  login.account.rakuten.com  │
+│          │                             └─────────────────────────────┘
+│   shop   │      Mobile BFF (JSON)      ┌─────────────────────────────┐
+│   CLI    │ ◄─────────────────────────► │  app-ichiba / mobileapp BFF │
+│          │                             └─────────────────────────────┘
+│          │    Cart & Checkout UI-API   ┌─────────────────────────────┐
+│          │ ◄─────────────────────────► │  (ui-api|sp).cart.step...   │
+└──────────┘                             └─────────────────────────────┘
+```
+
+**Authentication** uses RIAM OIDC Authorization Code + PKCE S256 + Ed25519 DPoP with rotating refresh tokens and automatic `Rz`/`Ra`/`Rb` session cookie minting. Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout operations require `shop login rakuten`.
+
 ### The approach
 
 - **No API keys** — stores don't offer public product APIs. We don't need them.
@@ -247,6 +265,27 @@ shop product 2643088989483257 --store facebook
 ```
 
 </details>
+
+### Rakuten Ichiba
+
+Full shopping support for `rakuten.co.jp` (`--store rakuten` or `rakuten.co.jp`) with whole-JPY pricing.
+
+- **Product IDs**: `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>`.
+- **Auth**: run `shop login rakuten`, open the returned URL, and pass the `jp.co.rakuten.android://` redirect URL (from the address bar or DevTools Network tab) to `shop login rakuten callback='<redirect-url>'`. If `checkout`, `addresses`, `payments`, or `order place` returns `auth_expired` with `details.checkoutAuthUrl`, open it and run `shop login rakuten checkout_callback='<redirect-url>'`.
+- **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` returns `not_supported`.
+- **Reviews & offers**: reviews support `--sort recent|helpful|rating` (max `--page-size 30`, max `--page 100`). `shop offers` discovers competing shops by JAN code sorted by price + shipping, falling back to the primary shop.
+- **Checkout**: `addresses` and `payments` require an item in the cart. Pass `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven) to `--payment`, `<methodId>:<carrierId>` to `--shipping`, and codes from `attributes.availableCoupons` to `--coupon`. 3DS2 challenges return `store_error` with `details.requires3DS` and `details.redirectUrl`.
+
+```bash
+shop login rakuten
+shop login rakuten callback='<redirect-url>'
+
+shop search "matcha" --store rakuten --min-price 1000 --filter free_shipping=true
+shop product 400231:10000209@20478 --store rakuten
+shop cart add 400231:10000209@20478 --store rakuten
+shop checkout --store rakuten --address <address-id> --payment card:<cardId> --shipping <methodId>:<carrierId>
+shop order place <checkout-id> --store rakuten
+```
 
 ### Product Details
 
@@ -727,6 +766,12 @@ To add a tracking provider, implement the interface and include it in the applic
 shop search "coffee" --store amazon.co.jp
 shop search "kaffee" --store amazon.de
 ```
+
+### Rakuten Ichiba
+
+| Store             | Domain          | Currency | Support      |
+| :---------------- | :-------------- | :------- | :----------- |
+| 🇯🇵 Rakuten Ichiba | `rakuten.co.jp` | JPY      | Full support |
 
 More providers coming. The `shop.Provider` interface is all you need to add one.
 

@@ -5,7 +5,7 @@ description: >
   carts, place orders, and track packages via the `shop` CLI. Use when asked to buy something, find a product,
   look up prices, add to cart, checkout, order, search for products, compare products, check
   availability, look at reviews, find deals, check a shipment, or save package tracking numbers. Currently supports
-  Amazon (US/UK/DE/JP/CA/AU) and Facebook Marketplace (anonymous search and listing details).
+  Amazon (US/UK/DE/JP/CA/AU), Rakuten Ichiba (rakuten.co.jp — full support), and Facebook Marketplace (anonymous search and listing details).
 ---
 
 # shop
@@ -28,6 +28,19 @@ shop login amazon
 # 2. Complete — run same command again after user authorizes
 shop login amazon
 # → .authenticated = true
+```
+
+Rakuten Ichiba (`--store rakuten` / `rakuten.co.jp`): catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) need no login; account/cart/checkout commands use RIAM OAuth 2.0 + PKCE + Ed25519 DPoP:
+
+```bash
+# 1. Start — open .challenge.url in a browser
+shop login rakuten
+
+# 2. Complete — pass the jp.co.rakuten.android:// redirect URL (from address bar or DevTools Network tab)
+shop login rakuten callback='<redirect-url>'
+
+# 3. Checkout step-up — only when checkout/addresses/payments/order place returns auth_expired with details.checkoutAuthUrl
+shop login rakuten checkout_callback='<redirect-url>'
 ```
 
 ```bash
@@ -70,6 +83,8 @@ Flags: `--sort` (relevance|price_low|price_high|rating|newest|best_seller), `--p
 
 Facebook Marketplace: `--store facebook --filter latitude=<latitude> --filter longitude=<longitude>`. Both coordinates are required; `city` is no longer supported. Search is stateless and uses one GraphQL request per native batch, with no HTML bootstrap, JavaScript discovery, or provider caches. Optional `--filter radius=` (miles, or `km` suffix). Use `--sort newest` for the newest local-pickup feed (shipping is off unless `--filter shipping=true`) and `--filter days_since_listed=N` to limit listing age to 1–365 days. Search uses native Marketplace GraphQL with explicit city coordinates, radius, sort, and listing-age variables. Search results include `attributes.location`, Facebook's Unix `attributes.creationTime` when available, with no independent distance verification. Radius is requested upstream; Facebook may include outside-radius recommendations. No `attributes.distanceKm` is supplied. `--page` follows Facebook's native cursor batches using `loadNext(24)`. `--page-size` caps a page locally without changing cursor boundaries, and `hasMore` mirrors Facebook's next-cursor state. `--min-price` / `--max-price` work. No cart or checkout.
 
+Rakuten Ichiba: `--filter` supports `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` is not supported.
+
 Response: `.products[]` has id, title, price, rating, url, badge, availability. `.hasMore` for pagination.
 
 ### Product Details
@@ -78,7 +93,7 @@ Response: `.products[]` has id, title, price, rating, url, badge, availability. 
 shop product B0D1XD1ZV3
 ```
 
-Amazon product IDs are ASINs. Facebook Marketplace IDs are numeric listing IDs or `https://www.facebook.com/marketplace/item/<id>/` URLs. Returns title, brand, price, listPrice, rating, images, specs, features, description, seller, availability, variantInfo.
+Amazon product IDs are ASINs. Rakuten Ichiba IDs are `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>` (not product URLs). Facebook Marketplace IDs are numeric listing IDs or `https://www.facebook.com/marketplace/item/<id>/` URLs. Returns title, brand, price, listPrice, rating, images, specs, features, description, seller, availability, variantInfo.
 
 ### Variants
 
@@ -112,7 +127,7 @@ shop reviews B0D1XD1ZV3
 shop reviews B0D1XD1ZV3 --sort recent --rating 5 --page 2
 ```
 
-Flags: `--sort` (recent|helpful for Amazon), `--rating` (1-5), `--page` (1-100), `--page-size` (1-100, default 10).
+Flags: `--sort` (recent|helpful for Amazon; recent|helpful|rating for Rakuten), `--rating` (1-5), `--page` (1-100), `--page-size` (1-100 for Amazon, default 10; 1-30 for Rakuten, default 20).
 
 Review bodies use the full text supplied by Amazon. Preserve `attributes.possiblyTruncated` when present; do not call that body complete. Aggregate ratings are product-wide even when filtering reviews. Use `hasMore` to decide whether to request another page. Pagination follows a live feed and later pages take additional requests; errors are not evidence that a product has no reviews.
 
@@ -124,6 +139,8 @@ shop offers B0D1XD1ZV3 --condition used_good
 ```
 
 Flags: `--condition` (new|used_like_new|used_good|used_fair|refurbished), `--page`, `--page-size`
+
+Rakuten Ichiba discovers competing shops by JAN code sorted by price + shipping, falling back to the primary shop when no JAN is present.
 
 ### Cart
 
@@ -149,6 +166,8 @@ shop checkout --address <id> --payment <id> --shipping <id> --coupon <code>
 
 Returns checkoutId, items, subtotal, shipping, tax, discount, total, shippingAddress, paymentMethod, shippingOptions, estimatedDelivery, warnings. **Does NOT place the order.**
 
+Rakuten Ichiba flags: `--payment` takes `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven); `--shipping` takes `<methodId>:<carrierId>` from `.shippingOptions[].id`; `--coupon` takes codes from `.attributes.availableCoupons`.
+
 ### Place Order
 
 ```bash
@@ -157,7 +176,7 @@ shop order place <checkout-id>
 
 ⚠️ **IRREVERSIBLE. Spends real money. Always confirm with the user before running.**
 
-Fails with `cart_changed` (exit 41) if cart was modified after checkout preview.
+Fails with `cart_changed` (exit 41) if cart was modified after checkout preview. On Rakuten Ichiba, `shop order place` may return `store_error` with `details.requires3DS = true` and `details.redirectUrl` when 3DS2 verification is required — surface `redirectUrl` to the user to complete verification.
 
 ### Shipment Tracking
 
@@ -268,7 +287,9 @@ Errors JSON on stderr: `{"code": "...", "message": "..."}`. Key exit codes:
 - 10 `auth_required` / 11 `auth_expired` — re-login
 - 30 `not_found` — bad ASIN / 31 `out_of_stock` — unavailable
 - 40 `cart_empty` / 41 `cart_changed` — re-run checkout before placing
+- 42 `quantity_limit` — requested quantity exceeds item or cart limit
 - 50 `rate_limited` — back off and retry; honor `details.retryAfter` when supplied
+- 51 `store_error` — store-side error (on Rakuten `order place`, check `details.requires3DS` and `details.redirectUrl`)
 - 51 `upstream_error` — tracking history unavailable or unexpected source response; report the failure, not “invalid tracking number”
 - 2 `invalid_input` — check arguments; duplicate saved shipments leave existing metadata unchanged
 
@@ -339,10 +360,10 @@ Show 2–3 reviews max by default, top helpful first.
 
 ## Gotchas
 
-- Prices are **always cents**. `--min-price 2000` = $20.00. Display: divide by 100.
+- Prices are minor units: cents for USD/EUR/GBP/CAD/AUD (divide by 100), whole JPY for Rakuten Ichiba and Amazon JP (do not divide by 100).
 - `order place` is **irreversible** — real charge, no undo.
-- `addresses` and `payments` require items in cart to return results (Amazon-specific quirk).
-- Cart state is per-store, persisted locally. `cart clear` before starting a new purchase flow.
-- Amazon only returns the buy-box offer from `offers` (single seller). Other providers may differ.
+- `addresses` and `payments` require at least one item in the cart (Amazon and Rakuten Ichiba).
+- `cart clear` empties the live store cart (not merely local state; Rakuten buy-later items stay intact) — confirm before clearing an existing cart.
+- Amazon `offers` returns only the buy-box offer; other providers (e.g. Rakuten Ichiba) return multiple offers.
 - `checkout` returns a `checkoutId` tied to cart state — if anything changes, re-checkout.
 - Facebook Marketplace is read-only. Search requires paired `--filter latitude=` and `--filter longitude=`; city-slug lookup is not supported. Product details still read HTML.
