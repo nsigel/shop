@@ -157,6 +157,26 @@ The Amazon provider speaks **TVSS** (TV Shopping Service) — the internal API b
 
 **Search** uses Amazon's mobile search for ASIN discovery and ranking, then enriches results through TVSS for structured data.
 
+### Rakuten Ichiba Provider
+
+The Rakuten Ichiba provider uses a pure-HTTP/REST architecture across Rakuten's mobile BFF and JSON Checkout UI-API — no browser automation and no Akamai 403s.
+
+```
+┌──────────┐   RIAM OIDC + PKCE + DPoP   ┌─────────────────────────────┐
+│          │ ◄─────────────────────────► │  login.account.rakuten.com  │
+│          │                             └─────────────────────────────┘
+│   shop   │      Mobile BFF (JSON)      ┌─────────────────────────────┐
+│   CLI    │ ◄─────────────────────────► │  app-ichiba / mobileapp BFF │
+│          │                             └─────────────────────────────┘
+│          │    Cart & Checkout UI-API   ┌─────────────────────────────┐
+│          │ ◄─────────────────────────► │  (ui-api|sp).cart.step...   │
+└──────────┘                             └─────────────────────────────┘
+```
+
+- **Catalog & member APIs** use Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` for guest catalog calls and `mobileapp-gateway.rakuten.co.jp` for authenticated member/cart endpoints).
+- **Cart & checkout** use Rakuten's JSON Checkout UI-API (`ui-api.cart.step.rakuten.co.jp` and `sp.cart.step.rakuten.co.jp`).
+- **Authentication** uses RIAM OIDC Authorization Code + PKCE S256 + Ed25519 DPoP: run `shop login rakuten`, open the returned URL in a browser, and complete with `shop login rakuten callback='<redirect-url>'`. Rotating refresh tokens and `Rz`/`Ra`/`Rb` session cookies are minted automatically. If `shop checkout` returns `auth_expired` with `details.checkoutAuthUrl`, complete checkout step-up by opening that URL and running `shop login rakuten checkout_callback='<redirect-url>'`.
+
 ### The approach
 
 - **No API keys** — stores don't offer public product APIs. We don't need them.
@@ -247,6 +267,44 @@ shop product 2643088989483257 --store facebook
 ```
 
 </details>
+
+### Rakuten Ichiba
+
+Full shopping support for `rakuten.co.jp` with whole-JPY pricing (`--min-price 1000` = ¥1,000, 0 decimal places).
+
+- **Store handles**: `--store rakuten`, `--store rakuten.co.jp`, or supported `rakuten.co.jp` subdomains (`www.rakuten.co.jp`, `ichiba.rakuten.co.jp`, `item.rakuten.co.jp`, `search.rakuten.co.jp`, `sp.cart.step.rakuten.co.jp`, `cart.step.rakuten.co.jp`).
+- **Product IDs**: `<shopId>:<itemId>` or variant-qualified `<shopId>:<itemId>@<variantId>` (returned by `shop search`, `shop variants`, and `shop offers`).
+- **Guest vs. authenticated operations**: `search`, `product`, `variants`, `reviews`, and `offers` work without login. Account, cart, and checkout commands (`whoami`, `cart`, `addresses`, `payments`, `checkout`, `order place`) require `shop login rakuten`.
+- **Search filters**: supports `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<comma-separated-tokens>`, plus `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Cursor pagination is not supported (`--cursor` returns `not_supported`).
+- **Reviews**: `--sort` supports `recent`, `helpful`, and `rating`; max `--page-size` is `30` and max `--page` is `100`.
+- **Offers**: when a product has a JAN code, `shop offers` discovers competing shops across Rakuten Ichiba sorted by total price + shipping (otherwise falls back to the primary shop's offer).
+- **Checkout**: `shop addresses` and `shop payments` require at least one item in the cart. Pass `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven) to `--payment`, and `<methodId>:<carrierId>` to `--shipping`. If `shop order place` requires 3DS2 verification, it returns `store_error` with `details.requires3DS: true` and `details.redirectUrl`.
+
+```bash
+# Authenticate (RIAM OAuth2 + PKCE + DPoP)
+shop login rakuten
+shop login rakuten callback='<redirect-url>'
+
+# Guest catalog operations (no login required)
+shop search "matcha" --store rakuten --min-price 1000 --filter free_shipping=true
+shop product 400231:10000209 --store rakuten
+shop variants 384677:10001910 --store rakuten
+shop reviews 400231:10000209 --store rakuten --sort helpful --page-size 30
+shop offers 400231:10000209 --store rakuten
+
+# Cart, checkout, and order (authenticated)
+shop cart add 384677:10001910@r-sku00000003 --store rakuten
+shop cart view --store rakuten
+shop cart clear --store rakuten
+
+# Checkout preview (complete step-up if auth_expired returns details.checkoutAuthUrl)
+shop checkout --store rakuten
+shop login rakuten checkout_callback='<redirect-url>'
+shop checkout --store rakuten --address <address-id> --payment card:<cardId> --shipping <methodId>:<carrierId>
+
+# Place order (⚠️ real money, real order)
+shop order place <checkout-id> --store rakuten
+```
 
 ### Product Details
 
@@ -727,6 +785,23 @@ To add a tracking provider, implement the interface and include it in the applic
 shop search "coffee" --store amazon.co.jp
 shop search "kaffee" --store amazon.de
 ```
+
+### Rakuten Ichiba
+
+| Store             | Domain          | Currency | Support      |
+| :---------------- | :-------------- | :------- | :----------- |
+| 🇯🇵 Rakuten Ichiba | `rakuten.co.jp` | JPY      | Full support |
+
+```bash
+shop search "matcha" --store rakuten
+shop product 400231:10000209 --store rakuten.co.jp
+```
+
+### Facebook Marketplace
+
+| Store                   | Domain         | Currency | Support                              |
+| :---------------------- | :------------- | :------- | :----------------------------------- |
+| 🇺🇸 Facebook Marketplace | `facebook.com` | USD      | Anonymous search and listing details |
 
 More providers coming. The `shop.Provider` interface is all you need to add one.
 
