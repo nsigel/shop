@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -280,8 +281,17 @@ func TestLoginLifecycle(t *testing.T) {
 			t.Fatalf("pending challenge changed: got %+v, want %+v", res2, res1)
 		}
 
-		_, err = env.store.Login(ctx, map[string]string{"password": "nope"})
-		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		// Cookie import keys are rejected cleanly.
+		for _, bad := range []map[string]string{
+			{"password": "nope"},
+			{"cookies": "Rz=abc"},
+			{"cookies_file": "/tmp/cookies.json"},
+			{"rz": "abc"},
+			{"browser": "maybe"},
+		} {
+			_, err = env.store.Login(ctx, bad)
+			assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		}
 		_, err = env.store.Login(ctx, map[string]string{"callback": redirectURI + "?state=wrong&code=auth-code-123"})
 		assertShopErrorCode(t, err, shop.ErrAuthFailed)
 
@@ -306,6 +316,12 @@ func TestLoginLifecycle(t *testing.T) {
 		if res4, err := env.store.Login(ctx, nil); err != nil || !res4.Authenticated || res4.Account.AccountID != "user-sub-42" || env.tokenCalls != 5 {
 			t.Fatalf("idempotent Login(nil) = (%+v, %v) tokenCalls=%d", res4, err, env.tokenCalls)
 		}
+
+		// force=true starts a fresh challenge even when authenticated.
+		resForce, err := env.store.Login(ctx, map[string]string{"force": "true", "browser": "false"})
+		if err != nil || resForce.Authenticated || resForce.Challenge == nil {
+			t.Fatalf("Login(force=true) = (%+v, %v)", resForce, err)
+		}
 	})
 
 	t.Run("raw code and cookie-mint failure still persists rotated refresh token", func(t *testing.T) {
@@ -322,6 +338,190 @@ func TestLoginLifecycle(t *testing.T) {
 		}
 		if p := env.readPersistedAuth(); p.RefreshToken != "rt-1" || p.DPoPNonce != "nonce-2" {
 			t.Fatalf("persisted auth lost token/nonce: %+v", p)
+		}
+	})
+}
+
+func TestBrowserLoginAndSilentSSO(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("browser=true completes RIAM DPoP login and persists SSOCookies", func(t *testing.T) {
+		env := newMockAuthEnv(t)
+		origBrowserFn := runBrowserLoginFn
+		t.Cleanup(func() { runBrowserLoginFn = origBrowserFn })
+
+		var seenAuthURL, seenState string
+		runBrowserLoginFn = func(_ context.Context, _, authURL, expectedState, authHost string) (*browserLoginResult, error) {
+			seenAuthURL, seenState = authURL, expectedState
+			u, _ := url.Parse(authURL)
+			env.mu.Lock()
+			env.expectedChallenge = u.Query().Get("code_challenge")
+			env.mu.Unlock()
+			return &browserLoginResult{
+				callbackURL: redirectURI + "?state=" + url.QueryEscape(expectedState) + "&code=auth-code-123",
+				ssoCookies: []storedCookie{{
+					Name: "OSSO", Value: "osso-from-cdp", Domain: authHost, Path: "/sso",
+					Expires: env.now.Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339), Secure: true, HttpOnly: true,
+				}},
+			}, nil
+		}
+
+		res, err := env.store.Login(ctx, map[string]string{"browser": "true"})
+		if err != nil || !res.Authenticated || res.Account == nil || res.Account.AccountID != "user-sub-42" {
+			t.Fatalf("Login(browser=true) = (%+v, %v)", res, err)
+		}
+		if !strings.Contains(seenAuthURL, "client_id=ichiba_android_long") || seenState == "" {
+			t.Fatalf("browser login got unexpected URL/state: url=%q state=%q", seenAuthURL, seenState)
+		}
+		p := env.readPersistedAuth()
+		if p.RefreshToken != "rt-4" || len(p.SSOCookies) != 1 || p.SSOCookies[0].Name != "OSSO" {
+			t.Fatalf("persisted auth missing RT or SSOCookies: %+v", p)
+		}
+
+		// Explicit browser=true re-authenticates even when already logged in.
+		calls := 0
+		runBrowserLoginFn = func(_ context.Context, _, authURL, expectedState, authHost string) (*browserLoginResult, error) {
+			calls++
+			u, _ := url.Parse(authURL)
+			env.mu.Lock()
+			env.expectedChallenge = u.Query().Get("code_challenge")
+			env.mu.Unlock()
+			return &browserLoginResult{
+				callbackURL: redirectURI + "?state=" + url.QueryEscape(expectedState) + "&code=auth-code-123",
+			}, nil
+		}
+		if res2, err := env.store.Login(ctx, map[string]string{"browser": "true"}); err != nil || !res2.Authenticated || calls != 1 {
+			t.Fatalf("re-auth Login(browser=true) = (%+v, %v) calls=%d", res2, err, calls)
+		}
+	})
+
+	t.Run("extractCallbackFromCDPEvent catches responseReceivedExtraInfo and requestWillBeSent", func(t *testing.T) {
+		wantCB := redirectURI + "?code=c-123&state=st-ok"
+		ev1 := json.RawMessage(fmt.Sprintf(`{"headers":{"Location":%q}}`, wantCB))
+		if got := extractCallbackFromCDPEvent("Network.responseReceivedExtraInfo", ev1, "st-ok"); got != wantCB {
+			t.Fatalf("extraInfo = %q, want %q", got, wantCB)
+		}
+		if got := extractCallbackFromCDPEvent("Network.responseReceivedExtraInfo", ev1, "st-wrong"); got != "" {
+			t.Fatalf("wrong state matched: %q", got)
+		}
+		ev2 := json.RawMessage(fmt.Sprintf(`{"request":{"url":%q}}`, wantCB))
+		if got := extractCallbackFromCDPEvent("Network.requestWillBeSent", ev2, "st-ok"); got != wantCB {
+			t.Fatalf("requestWillBeSent = %q, want %q", got, wantCB)
+		}
+	})
+
+	t.Run("resolveSilentSSO handles direct 302, sessionAlign form, untrusted hosts, and non-HTTPS rejection", func(t *testing.T) {
+		var (
+			ssoMu      sync.Mutex
+			alignHits  int
+			evilHits   int
+			formAction string
+		)
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ssoMu.Lock()
+			evilHits++
+			ssoMu.Unlock()
+			http.Error(w, "must not reach", http.StatusTeapot)
+		}))
+		t.Cleanup(evilSrv.Close)
+
+		var ssoSrv *httptest.Server
+		ssoSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sso/authorize/":
+				if r.URL.Query().Get("prompt") != "none" || !strings.Contains(r.Header.Get("Cookie"), "OSSO=osso-valid") {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("<html><body>login required</body></html>"))
+					return
+				}
+				w.Header().Add("Set-Cookie", "OSAT=osat-fresh; Path=/sso; HttpOnly")
+				w.Header().Add("Set-Cookie", "OSSO=osso-valid; Path=/sso; Max-Age=7776000; HttpOnly")
+				if strings.Contains(r.Header.Get("Cookie"), "OSAT=osat-fresh") {
+					http.Redirect(w, r, ssoSrv.URL+"/login?code=direct-code", http.StatusFound)
+					return
+				}
+				ssoMu.Lock()
+				act := formAction
+				ssoMu.Unlock()
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = fmt.Fprintf(w, `<html><body><form id="post_form" method="post" action="%s"><input type="hidden" name="align_token" value="tok-align-1"></form></body></html>`, act)
+			case sessionAlignPath:
+				if r.Method != http.MethodPost {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				_ = r.ParseForm()
+				if r.Form.Get("align_token") != "tok-align-1" {
+					http.Error(w, "bad token", http.StatusBadRequest)
+					return
+				}
+				ssoMu.Lock()
+				alignHits++
+				ssoMu.Unlock()
+				w.Header().Add("Set-Cookie", "Rz=rz-aligned; Domain=.rakuten.co.jp; Path=/; Max-Age=7776000")
+				http.Redirect(w, r, ssoSrv.URL+"/login?code=aligned-code", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(ssoSrv.Close)
+
+		s, err := New(t.TempDir(), ssoSrv.Client())
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		s.endpoints.authBaseURL = ssoSrv.URL
+		s.endpoints.memberIDBaseURL = ssoSrv.URL
+		s.endpoints.cartBaseURL = ssoSrv.URL
+		s.endpoints.checkoutAPIBaseURL = ssoSrv.URL
+
+		authURL, _ := url.Parse(ssoSrv.URL + "/sso/authorize/?client_id=rakuten_shopcart_jid_web&redirect_uri=" + url.QueryEscape(ssoSrv.URL+"/login"))
+
+		// 1. sessionAlign path (OSSO without OSAT) -> absorbs Rz into cartCS, pure in-memory (no disk write).
+		ssoMu.Lock()
+		formAction = ssoSrv.URL + sessionAlignPath
+		ssoMu.Unlock()
+		auth := &authState{
+			State:      stateAuthenticated,
+			SSOCookies: []storedCookie{{Name: "OSSO", Value: "osso-valid", Domain: "127.0.0.1", Path: "/sso"}},
+		}
+		cs := s.initCartSession("")
+		res, err := s.resolveSilentSSO(ctx, auth, authURL, cs)
+		if err != nil || !strings.HasSuffix(res.callbackURL, "/login?code=aligned-code") || !res.ssoChanged || !res.alignedCookies || alignHits != 1 {
+			t.Fatalf("resolveSilentSSO(sessionAlign) = (%+v, %v) alignHits=%d", res, err, alignHits)
+		}
+		if onDisk, _ := s.loadAuth(); onDisk != nil {
+			t.Fatalf("resolveSilentSSO wrote to disk unexpectedly: %+v", onDisk)
+		}
+
+		// 2. Direct 302 path when OSAT is present.
+		auth.SSOCookies = res.ssoCookies
+		res2, err := s.resolveSilentSSO(ctx, auth, authURL, cs)
+		if err != nil || !strings.HasSuffix(res2.callbackURL, "/login?code=direct-code") || alignHits != 1 {
+			t.Fatalf("resolveSilentSSO(direct 302) = (%+v, %v) alignHits=%d", res2, err, alignHits)
+		}
+
+		// 3. Untrusted sessionAlign host is rejected with 0 requests to evilSrv.
+		ssoMu.Lock()
+		formAction = evilSrv.URL + sessionAlignPath
+		ssoMu.Unlock()
+		authOnlyOSSO := &authState{
+			State:      stateAuthenticated,
+			SSOCookies: []storedCookie{{Name: "OSSO", Value: "osso-valid", Domain: "127.0.0.1", Path: "/sso"}},
+		}
+		if _, err := s.resolveSilentSSO(ctx, authOnlyOSSO, authURL, cs); !errors.Is(err, errSilentSSOInteractive) {
+			t.Fatalf("untrusted sessionAlign err = %v, want errSilentSSOInteractive", err)
+		}
+		if evilHits != 0 {
+			t.Fatalf("evilSrv received %d hits, want 0", evilHits)
+		}
+
+		// 4. Non-HTTPS non-loopback authBaseURL is rejected.
+		sHTTP, _ := New(t.TempDir(), ssoSrv.Client())
+		sHTTP.endpoints.authBaseURL = "http://login.account.rakuten.com"
+		httpURL, _ := url.Parse("http://login.account.rakuten.com/sso/authorize/?client_id=test")
+		if _, err := sHTTP.resolveSilentSSO(ctx, &authState{SSOCookies: []storedCookie{{Name: "OSSO", Value: "v", Domain: "login.account.rakuten.com", Path: "/sso"}}}, httpURL, nil); !errors.Is(err, errSilentSSOInteractive) {
+			t.Fatalf("resolveSilentSSO over non-loopback HTTP = %v, want errSilentSSOInteractive", err)
 		}
 	})
 }

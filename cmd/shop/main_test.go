@@ -208,3 +208,31 @@ func TestRakutenWhoAmIUnauthenticatedOffline(t *testing.T) {
 		t.Errorf("expected empty stdout on auth_required, got %q", out)
 	}
 }
+
+func TestRakutenLoginChallengeAndValidationCLI(t *testing.T) {
+	t.Run("non-interactive login returns RIAM PKCE challenge without launching a browser", func(t *testing.T) {
+		t.Setenv("SHOP_NO_BROWSER", "1")
+		cfgDir := t.TempDir()
+		out, err := runCLI(t, cfgDir, "login", "rakuten", "--json")
+		if err != nil {
+			t.Fatalf("login rakuten: %v", err)
+		}
+		var res shop.LoginResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal login result (%q): %v", out, err)
+		}
+		if res.Authenticated || res.Challenge == nil ||
+			!strings.Contains(res.Challenge.URL, "client_id=ichiba_android_long") ||
+			!strings.Contains(res.Challenge.Message, "browser=true") {
+			t.Fatalf("unexpected login challenge: %+v", res)
+		}
+	})
+
+	t.Run("unsupported cred key returns invalid_input", func(t *testing.T) {
+		_, err := runCLI(t, t.TempDir(), "login", "rakuten", "cookies=Rz=nope", "--json")
+		var se *shop.Error
+		if !errors.As(err, &se) || se.Code != shop.ErrInvalidInput {
+			t.Fatalf("login rakuten cookies=... err = %v, want ErrInvalidInput", err)
+		}
+	})
+}

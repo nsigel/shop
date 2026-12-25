@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,7 @@ type storedCookie struct {
 // authState is persisted as JSON via config.SaveAuth (0600 permissions).
 type authState struct {
 	State             string         `json:"state"`
+	SessionID         string         `json:"sessionId,omitempty"`
 	KeySeed           string         `json:"keySeed,omitempty"`
 	CodeVerifier      string         `json:"codeVerifier,omitempty"`
 	OAuthState        string         `json:"oauthState,omitempty"`
@@ -73,11 +75,24 @@ type authState struct {
 	RbCookie          string         `json:"rbCookie,omitempty"`
 	RbExpiry          string         `json:"rbExpiry,omitempty"`
 	CheckoutCookies   []storedCookie `json:"checkoutCookies,omitempty"`
+	SSOCookies        []storedCookie `json:"ssoCookies,omitempty"`
 	AuthenticatedAt   string         `json:"authenticatedAt,omitempty"`
 }
 
 func (a *authState) isPending() bool       { return a.State == statePending }
 func (a *authState) isAuthenticated() bool { return a.State == stateAuthenticated }
+
+func (a *authState) hasSSOCookies(now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	for _, c := range a.SSOCookies {
+		if validStoredCookie(c.Name, c.Value) && !isStoredCookieExpired(c.Expires, now) {
+			return true
+		}
+	}
+	return false
+}
 
 func (a *authState) isPendingExpired(now time.Time) bool {
 	return isExpiredOrNear(a.PendingExpiresAt, now, 0)
@@ -112,8 +127,15 @@ func (s *Store) acquireTokenSem(ctx context.Context) error {
 
 func (s *Store) releaseTokenSem() { <-s.tokenSem }
 
+func (s *Store) reloginHint() string {
+	return fmt.Sprintf("run 'shop login --store %s force=true'", s.handle)
+}
+
 // Login implements shop.Store.Login using Rakuten's RIAM OAuth 2.0 PKCE + DPoP
-// flow, and also supports checkout step-up authentication via checkout_callback.
+// flow. On an interactive desktop terminal (or when browser=true is passed), it
+// launches Chromium over CDP to capture Rakuten's redirect and SSO session
+// automatically. Headless/non-TTY callers receive a non-blocking OAuth
+// challenge and complete login via callback='<redirect-url>'.
 func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.LoginResult, error) {
 	parsed, err := parseLoginCreds(creds)
 	if err != nil {
@@ -135,27 +157,59 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 			return nil, err
 		}
 
-		return s.completeLogin(ctx, state, parsed.callback, parsed.code, parsed.state)
+		return s.completeLogin(ctx, state, parsed.callback, parsed.code, parsed.state, nil)
 	}
 
+	var browserBin string
+	useBrowser := parsed.browser == "true"
+	if parsed.browser == "" {
+		browserBin, err = s.resolveAutoBrowser()
+		if err != nil {
+			return nil, err
+		}
+		useBrowser = browserBin != ""
+	}
+
+	// Explicit browser=true implies re-authentication so users recovering an
+	// expired session don't hit a silent no-op.
+	forceReauth := parsed.force || parsed.browser == "true"
+
+	pendingState, res, err := s.prepareLoginLocked(useBrowser, forceReauth)
+	if err != nil || !useBrowser || res.Authenticated {
+		return res, err
+	}
+
+	browserRes, err := runBrowserLoginFn(ctx, browserBin, res.Challenge.URL, pendingState.OAuthState, s.authHost())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.acquireTokenSem(ctx); err != nil {
+		return nil, err
+	}
+	defer s.releaseTokenSem()
+
+	return s.completeLogin(ctx, pendingState, browserRes.callbackURL, "", "", browserRes.ssoCookies)
+}
+
+func (s *Store) prepareLoginLocked(useBrowser, forceReauth bool) (*authState, *shop.LoginResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	state, err := s.loadAuthLocked()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	if state != nil && state.isAuthenticated() {
-		return &shop.LoginResult{
+	if !forceReauth && state != nil && state.isAuthenticated() {
+		return nil, &shop.LoginResult{
 			Authenticated: true,
 			Account:       accountInfoFromState(state),
 		}, nil
 	}
 
 	now := s.now()
-	if state != nil && state.isPending() && !state.isPendingExpired(now) {
-		return &shop.LoginResult{
+	if !useBrowser && !forceReauth && state != nil && state.isPending() && !state.isPendingExpired(now) {
+		return state, &shop.LoginResult{
 			Authenticated: false,
 			Challenge:     s.buildChallenge(state.CodeVerifier, state.OAuthState, state.PendingExpiresAt),
 		}, nil
@@ -206,8 +260,7 @@ func (s *Store) clearLocalAuth() (string, error) {
 }
 
 // WhoAmI implements shop.Store.WhoAmI. It loads stored auth state and enriches
-// the returned AccountInfo with memberPointInfo from the authenticated BFF on
-// a best-effort basis.
+// the returned AccountInfo from Rakuten's memberPointInfo BFF on a best-effort basis.
 func (s *Store) WhoAmI(ctx context.Context) (*shop.AccountInfo, error) {
 	state, err := s.loadAuthenticatedAuth()
 	if err != nil {
@@ -293,18 +346,16 @@ func (s *Store) ensureAccessToken(ctx context.Context, failedToken string) (stri
 	return state.AccessToken, nil
 }
 
-// ensureCookies ensures valid Rz, Ra, and Rb RIAM session cookies, minting any
+// ensureCookies ensures valid Rz, Ra, and Rb Rakuten session cookies, minting
 // missing or near-expiry cookies via RFC 8693 token-exchange and persisting
 // rotated refresh tokens and DPoP nonces.
 func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (*authState, error) {
-	if !forceRefresh {
-		state, err := s.loadAuthenticatedAuth()
-		if err != nil {
-			return nil, err
-		}
-		if state.hasFreshCookies(s.now()) {
-			return state, nil
-		}
+	state, err := s.loadAuthenticatedAuth()
+	if err != nil {
+		return nil, err
+	}
+	if !forceRefresh && state.hasFreshCookies(s.now()) {
+		return state, nil
 	}
 
 	if err := s.acquireTokenSem(ctx); err != nil {
@@ -312,7 +363,7 @@ func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (*authStat
 	}
 	defer s.releaseTokenSem()
 
-	state, err := s.loadAuthenticatedAuth()
+	state, err = s.loadAuthenticatedAuth()
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +399,8 @@ type loginCreds struct {
 	checkoutCallback string
 	code             string
 	state            string
+	browser          string
+	force            bool
 }
 
 func (c loginCreds) hasOAuthCreds() bool {
@@ -370,16 +423,28 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 			parsed.code = strings.TrimSpace(v)
 		case "state":
 			parsed.state = strings.TrimSpace(v)
+		case "browser":
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "invalid browser value %q; expected true or false", v)
+			}
+			parsed.browser = strconv.FormatBool(b)
+		case "force":
+			f, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "invalid force value %q; expected true or false", v)
+			}
+			parsed.force = f
 		default:
-			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, code, or state", k)
+			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, browser, or force", k)
 		}
 	}
 
 	if hasCheckoutKey && parsed.checkoutCallback == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL is required")
 	}
-	if parsed.checkoutCallback != "" && parsed.hasOAuthCreds() {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with callback, code, or state")
+	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.browser != "" || parsed.force) {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with other login parameters")
 	}
 	if parsed.callback != "" && parsed.code != "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")
@@ -390,69 +455,14 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 	if parsed.state != "" && parsed.callback == "" && parsed.code == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "state requires code or callback")
 	}
+	if (parsed.browser != "" || parsed.force) && parsed.hasOAuthCreds() {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "browser/force cannot be combined with callback, code, or state")
+	}
 
 	return parsed, nil
 }
 
-func (s *Store) completeCheckoutStepUp(ctx context.Context, rawCallback string) (*shop.LoginResult, error) {
-	if _, err := s.loadAuthenticatedAuth(); err != nil {
-		return nil, err
-	}
-
-	cbURL, err := url.Parse(rawCallback)
-	if err != nil || (cbURL.Scheme != "http" && cbURL.Scheme != "https") || cbURL.Host == "" || cbURL.User != nil {
-		// Omit rawCallback so OAuth code/state parameters cannot leak into logs.
-		return nil, shop.Errorf(shop.ErrInvalidInput, "invalid checkout_callback URL")
-	}
-
-	if !isAllowedCartRedirect(nil, cbURL, s.allowedCheckoutBases()...) {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL host %q is not an allowed Rakuten checkout host", cbURL.Host)
-	}
-
-	auth, err := s.ensureCookies(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-
-	cs := s.newCartSession(auth, true)
-	receivedCookies, err := cs.followCheckoutCallback(ctx, cbURL, auth)
-	if err != nil {
-		return nil, err
-	}
-
-	// Reload auth state under lock so we preserve any rotated tokens/nonces
-	// while persisting only cookies actually received during step-up callback.
-	account, err := s.saveCheckoutCookies(receivedCookies)
-	if err != nil {
-		return nil, err
-	}
-
-	return &shop.LoginResult{
-		Authenticated: true,
-		Account:       account,
-	}, nil
-}
-
-func (s *Store) saveCheckoutCookies(cookies []storedCookie) (*shop.AccountInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	latest, err := s.loadAuthLocked()
-	if err != nil {
-		return nil, err
-	}
-	if latest == nil || !latest.isAuthenticated() {
-		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
-	}
-	latest.CheckoutCookies = cookies
-	if err := s.saveAuthLocked(latest); err != nil {
-		return nil, err
-	}
-
-	return accountInfoFromState(latest), nil
-}
-
-func (s *Store) startChallengeLocked(now time.Time) (*shop.LoginResult, error) {
+func (s *Store) startChallengeLocked(now time.Time) (*authState, *shop.LoginResult, error) {
 	seed, _ := generateKeyPair()
 	verifier, _ := generatePKCE()
 	oauthState := generateState()
@@ -467,10 +477,10 @@ func (s *Store) startChallengeLocked(now time.Time) (*shop.LoginResult, error) {
 	}
 
 	if err := s.saveAuthLocked(state); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return &shop.LoginResult{
+	return state, &shop.LoginResult{
 		Authenticated: false,
 		Challenge:     s.buildChallenge(verifier, oauthState, expiresAt),
 	}, nil
@@ -482,7 +492,7 @@ func (s *Store) buildChallenge(verifier, oauthState, expiresAt string) *shop.Cha
 	return &shop.Challenge{
 		URL:       authURL,
 		ExpiresAt: expiresAt,
-		Message:   fmt.Sprintf("Open %s in a browser, complete Rakuten login, then run: shop login --store %s callback='<redirect-url>'", authURL, s.handle),
+		Message:   fmt.Sprintf("Open the URL above (or run 'shop login %s browser=true' on desktop), then run: shop login %s callback='<redirect-url>'", providerName, providerName),
 	}
 }
 
@@ -502,7 +512,7 @@ func (s *Store) buildAuthorizeURL(codeChallenge, oauthState string) string {
 	return joinURL(s.endpoints.authBaseURL, "/sso/authorize") + "?" + params.Encode()
 }
 
-func (s *Store) completeLogin(ctx context.Context, state *authState, callback, code, stateParam string) (*shop.LoginResult, error) {
+func (s *Store) completeLogin(ctx context.Context, state *authState, callback, code, stateParam string, ssoCookies []storedCookie) (*shop.LoginResult, error) {
 	if state == nil || !state.isPending() {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "no pending login challenge; run 'shop login --store %s' first", s.handle)
 	}
@@ -555,6 +565,7 @@ func (s *Store) completeLogin(ctx context.Context, state *authState, callback, c
 
 	now = s.now()
 	next.State = stateAuthenticated
+	next.SessionID = newUUIDv4()
 	next.CodeVerifier = ""
 	next.OAuthState = ""
 	next.PendingExpiresAt = ""
@@ -562,6 +573,9 @@ func (s *Store) completeLogin(ctx context.Context, state *authState, callback, c
 	next.AccessTokenExpiry = computeExpiry(now, tok.ExpiresIn, defaultAccessTokenTTL)
 	if tok.RefreshToken != "" {
 		next.RefreshToken = tok.RefreshToken
+	}
+	if len(ssoCookies) > 0 {
+		next.SSOCookies = ssoCookies
 	}
 	next.AuthenticatedAt = now.UTC().Format(time.RFC3339)
 
@@ -732,7 +746,7 @@ func (s *Store) exchangeTokenAndPersist(
 	apply func(next *authState, tok *tokenResponse),
 ) error {
 	if state.RefreshToken == "" {
-		return shop.Errorf(shop.ErrAuthExpired, "refresh token missing; run 'shop login --store %s' again", s.handle)
+		return shop.Errorf(shop.ErrAuthExpired, "refresh token missing; %s", s.reloginHint())
 	}
 
 	next := *state
@@ -837,6 +851,25 @@ func (s *Store) saveAuth(state *authState) error {
 	return s.saveAuthLocked(state)
 }
 
+// updateAuthIfSessionMatches performs a locked read-modify-write against the
+// stored auth file only when the on-disk session is still authenticated and
+// matches expectedSessionID (preventing stale background refreshes from
+// resurrecting a logged-out session or clobbering a newer login).
+func (s *Store) updateAuthIfSessionMatches(expectedSessionID string, mutate func(*authState) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	latest, err := s.loadAuthLocked()
+	if err != nil || latest == nil || !latest.isAuthenticated() {
+		return
+	}
+	if expectedSessionID != "" && latest.SessionID != expectedSessionID {
+		return
+	}
+	if mutate(latest) {
+		_ = s.saveAuthLocked(latest)
+	}
+}
+
 func (s *Store) loadAuthLocked() (*authState, error) {
 	raw, err := config.LoadAuth(s.configDir, s.handle)
 	if err != nil {
@@ -929,7 +962,15 @@ func accountInfoFromState(state *authState) *shop.AccountInfo {
 }
 
 func preferredExpiry(state *authState) string {
-	return cmp.Or(state.RzExpiry, state.AccessTokenExpiry)
+	if state.RzExpiry != "" {
+		return state.RzExpiry
+	}
+	for _, c := range state.SSOCookies {
+		if c.Name == "OSSO" && c.Expires != "" {
+			return c.Expires
+		}
+	}
+	return state.AccessTokenExpiry
 }
 
 func computeExpiry(now time.Time, expiresIn int, fallback time.Duration) string {

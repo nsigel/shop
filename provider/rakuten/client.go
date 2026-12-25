@@ -22,6 +22,7 @@ const (
 	riamProfile        = "riam-2025"
 	idSDKUserAgent     = "idsdk5.0.0-e0be755/ichiba_android_long"
 	ichibaAppUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 IchibaApp-jp.co.rakuten.android/15.2.0"
+	webUserAgent       = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
 
 	maxErrorBodyLen = 256
 	maxResponseSize = 16 << 20

@@ -1,8 +1,10 @@
 package rakuten
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,57 +16,27 @@ import (
 )
 
 const (
-	basketWrapperAddPath    = "direct/basketwrapper/add/v2"
-	basketWrapperFeatureKey = "basketWrapperInfo"
-	basketWrapperClientCode = 105
+	directCartAddOrigin  = "https://item.rakuten.co.jp"
+	directCartAddReferer = "https://item.rakuten.co.jp/"
 )
 
 type cartImpl struct {
 	store *Store
 }
 
-type basketWrapperParams struct {
-	ClientCode     int                   `json:"clientCode"`
-	CartSessionKey string                `json:"cartSessionKey"`
-	Actions        []basketWrapperAction `json:"actions"`
-}
-
-type basketWrapperAction struct {
-	Service string                     `json:"service"`
-	Request *basketWrapperAddItemInput `json:"request,omitempty"`
-}
-
-type basketWrapperAddItemInput struct {
-	ShopID      int64          `json:"shopId"`
-	ItemID      int64          `json:"itemId"`
-	SocialGift  bool           `json:"socialGift"`
-	InventoryID int            `json:"inventoryId"`
-	VariantID   string         `json:"variantId"`
-	Units       int            `json:"units"`
-	ChoiceList  []any          `json:"choiceList"`
-	InfoMap     map[string]any `json:"infoMap"`
-}
-
-type basketWrapperResponseData struct {
-	ActionResults []basketWrapperActionResult `json:"actionResults"`
-}
-
-type basketWrapperActionResult struct {
-	Service  string                      `json:"service"`
-	Response basketWrapperActionResponse `json:"response"`
-}
-
-type basketWrapperActionResponse struct {
+type directCartAddResponse struct {
 	ResultCode    flexString `json:"resultCode"`
 	ResultMessage string     `json:"resultMessage,omitempty"`
+	DialogTitle   string     `json:"dialogTitle,omitempty"`
 }
 
 type deleteCartItemRequest struct {
 	AggregatedShops []string `json:"aggregatedShops"`
 }
 
-// Add adds a product to the authenticated Rakuten Ichiba cart via mobile BFF
-// direct/basketwrapper/add/v2 and returns a refreshed cart snapshot.
+// Add adds a product to the authenticated Rakuten Ichiba cart via Rakuten's web
+// direct cart-add endpoint (direct.step.rakuten.co.jp/rms/mall/cartAdd/) and
+// returns a refreshed cart snapshot.
 func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *shop.CartAddOptions) (*shop.CartContents, error) {
 	if quantity < 1 {
 		return nil, shop.Errorf(shop.ErrInvalidInput, "quantity must be >= 1, got %d", quantity)
@@ -92,43 +64,139 @@ func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *sh
 		}
 	}
 
-	reqBody := bffEnvelopeRequest{
-		Common: bffCommon{Params: map[string]any{}},
-		Features: map[string]bffFeatureRequest{
-			basketWrapperFeatureKey: {
-				Params: basketWrapperParams{
-					ClientCode:     basketWrapperClientCode,
-					CartSessionKey: "",
-					Actions: []basketWrapperAction{
-						{
-							Service: "addItem",
-							Request: &basketWrapperAddItemInput{
-								ShopID:      ref.ShopID,
-								ItemID:      ref.ItemID,
-								SocialGift:  false,
-								InventoryID: 0,
-								VariantID:   variantID,
-								Units:       quantity,
-								ChoiceList:  []any{},
-								InfoMap:     map[string]any{},
-							},
-						},
-						{Service: "createCartSessionKey"},
-					},
-				},
-			},
-		},
-	}
-
-	var respData basketWrapperResponseData
-	if err := c.store.doBFFAuthed(ctx, basketWrapperAddPath, reqBody, basketWrapperFeatureKey, &respData); err != nil {
-		return nil, err
-	}
-	if err := validateBasketAddResult(&respData); err != nil {
+	auth, err := c.store.ensureCookies(ctx, false)
+	if err != nil {
 		return nil, err
 	}
 
-	return c.View(ctx)
+	cs := c.store.newCartSession(auth, true)
+	respData, usedVariantID, err := c.postDirectCartAddWithSingleSKUFallback(ctx, cs, ref, variantID, quantity)
+	if err != nil && shop.IsAuthExpired(err) {
+		// The cartAdd mutation itself was rejected before applying; refresh
+		// cookies and retry once.
+		auth, err = c.store.ensureCookies(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		cs = c.store.newCartSession(auth, false)
+		respData, usedVariantID, err = c.postDirectCartAddWithSingleSKUFallback(ctx, cs, ref, usedVariantID, quantity)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateDirectCartAddResult(respData); err != nil {
+		return nil, err
+	}
+
+	// Cart mutation already succeeded (resultCode == "0"); never replay the
+	// add POST if the follow-up cart read hits an auth expiry — refresh auth
+	// and retry only the cart read.
+	cartState, err := cs.loadCartState(ctx)
+	if err == nil && cartState.isLoggedIn() {
+		return mapCartState(cartState), nil
+	}
+	if err != nil && !shop.IsAuthExpired(err) {
+		return nil, err
+	}
+
+	auth, err = c.store.ensureCookies(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	cs = c.store.newCartSession(auth, false)
+	cartState, err = cs.loadCartState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !cartState.isLoggedIn() {
+		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; %s", c.store.reloginHint())
+	}
+	return mapCartState(cartState), nil
+}
+
+func (c *cartImpl) postDirectCartAddWithSingleSKUFallback(ctx context.Context, cs *cartSession, ref itemRef, variantID string, quantity int) (*directCartAddResponse, string, error) {
+	respData, err := c.postDirectCartAdd(ctx, cs, ref, variantID, quantity)
+	if err != nil {
+		return nil, variantID, err
+	}
+
+	// Single-SKU normal-inventory items reject variant_id with P0301 on the web
+	// directCartAdd endpoint; if an explicit @variantId matches the sole SKU of
+	// an inventoryType==1 item, retry once without variant_id.
+	if strings.TrimSpace(string(respData.ResultCode)) == "P0301" && ref.VariantID != "" && variantID != "" {
+		if c.isSingleSKUNormalItem(ctx, ref) {
+			respData, err = c.postDirectCartAdd(ctx, cs, ref, "", quantity)
+			return respData, "", err
+		}
+	}
+	return respData, variantID, nil
+}
+
+func (c *cartImpl) postDirectCartAdd(ctx context.Context, cs *cartSession, ref itemRef, variantID string, quantity int) (*directCartAddResponse, error) {
+	addURL, err := url.Parse(c.store.endpoints.cartAddURL)
+	if err != nil {
+		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten cartAdd URL: %v", err)
+	}
+
+	form := url.Values{
+		"device":          {"sp"},
+		"shopid":          {strconv.FormatInt(ref.ShopID, 10)},
+		"itemid":          {strconv.FormatInt(ref.ItemID, 10)},
+		"units":           {strconv.Itoa(quantity)},
+		"response_encode": {"utf8"},
+	}
+	if variantID != "" {
+		form.Set("variant_id", variantID)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, addURL.String(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, shop.Errorf(shop.ErrInternal, "build rakuten cartAdd request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Origin", directCartAddOrigin)
+	req.Header.Set("Referer", directCartAddReferer)
+	req.Header.Set("Accept-Language", "ja-JP,ja;q=0.9")
+	req.Header.Set("User-Agent", webUserAgent)
+	if hdr := cs.cookieHeaderForURL(addURL); hdr != "" {
+		req.Header.Set("Cookie", hdr)
+	}
+
+	resp, err := c.store.client.Do(req)
+	if err != nil {
+		return nil, shop.Errorf(shop.ErrNetwork, "rakuten cartAdd request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	cs.absorbResponseHeaders(addURL, resp.Header)
+
+	body, err := readResponseBody(resp, "rakuten cartAdd")
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, mapHTTPStatusError(resp.StatusCode, "rakuten cartAdd", truncateBody(body), true)
+	}
+
+	var parsed directCartAddResponse
+	if err := json.Unmarshal(bytes.TrimSpace(body), &parsed); err != nil {
+		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten cartAdd response: %v", err)
+	}
+	return &parsed, nil
+}
+
+func (c *cartImpl) isSingleSKUNormalItem(ctx context.Context, ref itemRef) bool {
+	screen, err := c.store.fetchItemScreen(ctx, ref)
+	if err != nil {
+		return false
+	}
+	item := screen.Item
+	if item.InventoryType != 1 || len(item.VariantSelectors) > 0 || len(item.Variants) != 1 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(item.Variants[0].SkuID), ref.VariantID)
 }
 
 func (c *cartImpl) resolveDefaultVariantID(ctx context.Context, ref itemRef) (string, error) {
@@ -140,6 +208,10 @@ func (c *cartImpl) resolveDefaultVariantID(ctx context.Context, ref itemRef) (st
 	item := screen.Item
 	if _, blocked := itemAvailabilityBlock(item); blocked {
 		return "", shop.Errorf(shop.ErrOutOfStock, "rakuten item %s is out of stock or unavailable", formatItemID(ref.ShopID, ref.ItemID, ""))
+	}
+	// Single-SKU normal-inventory items omit variant_id on directCartAdd.
+	if item.InventoryType == 1 && len(item.VariantSelectors) == 0 && len(item.Variants) <= 1 {
+		return "", nil
 	}
 	if len(item.Variants) == 0 {
 		return "", nil
@@ -160,23 +232,21 @@ func (c *cartImpl) resolveDefaultVariantID(ctx context.Context, ref itemRef) (st
 	return "", shop.Errorf(shop.ErrOutOfStock, "rakuten item %s has no available variants", formatItemID(ref.ShopID, ref.ItemID, ""))
 }
 
-func validateBasketAddResult(resp *basketWrapperResponseData) error {
+func validateDirectCartAddResult(resp *directCartAddResponse) error {
 	if resp == nil {
-		return shop.Errorf(shop.ErrStoreError, "rakuten basketwrapper response is empty")
+		return shop.Errorf(shop.ErrStoreError, "rakuten cartAdd response is empty")
 	}
 
-	for _, action := range resp.ActionResults {
-		if action.Service != "addItem" {
-			continue
-		}
-		code := strings.TrimSpace(string(action.Response.ResultCode))
-		if code == "0" {
-			return nil
-		}
-		return mapBasketAddError(code, strings.TrimSpace(action.Response.ResultMessage))
+	code := strings.TrimSpace(string(resp.ResultCode))
+	if code == "0" {
+		return nil
 	}
 
-	return shop.Errorf(shop.ErrStoreError, "rakuten basketwrapper response missing addItem result")
+	msg := strings.TrimSpace(resp.ResultMessage)
+	if msg == "" {
+		msg = strings.TrimSpace(resp.DialogTitle)
+	}
+	return mapBasketAddError(code, msg)
 }
 
 func mapBasketAddError(code, message string) *shop.Error {
@@ -330,7 +400,7 @@ func (c *cartImpl) deleteLinesAndRefresh(
 		return nil, err
 	}
 	if refreshed == nil || refreshed.CheckoutUser == nil || !refreshed.CheckoutUser.IsLoggedIn {
-		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; run 'shop login --store %s' again", c.store.handle)
+		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; %s", c.store.reloginHint())
 	}
 
 	return mapCartState(refreshed), nil
