@@ -113,14 +113,19 @@ func (s *Store) releaseTokenSem() {
 	<-s.tokenSem
 }
 
-// Login implements shop.Store.Login using Rakuten's RIAM OAuth 2.0 PKCE + DPoP flow.
+// Login implements shop.Store.Login using Rakuten's RIAM OAuth 2.0 PKCE + DPoP
+// flow, and also supports checkout step-up authentication via checkout_callback.
 func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.LoginResult, error) {
-	callback, code, stateParam, hasCreds, err := parseLoginCreds(creds)
+	parsed, err := parseLoginCreds(creds)
 	if err != nil {
 		return nil, err
 	}
 
-	if hasCreds {
+	if parsed.checkoutCallback != "" {
+		return s.completeCheckoutStepUp(ctx, parsed.checkoutCallback)
+	}
+
+	if parsed.hasOAuthCreds() {
 		if err := s.acquireTokenSem(ctx); err != nil {
 			return nil, err
 		}
@@ -131,7 +136,7 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 			return nil, err
 		}
 
-		return s.completeLogin(ctx, state, callback, code, stateParam)
+		return s.completeLogin(ctx, state, parsed.callback, parsed.code, parsed.state)
 	}
 
 	s.mu.Lock()
@@ -374,33 +379,114 @@ func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (rz, ra, r
 	return state.RzCookie, state.RaCookie, state.RbCookie, nil
 }
 
-func parseLoginCreds(creds map[string]string) (callback, code, stateParam string, hasCreds bool, err error) {
+type loginCreds struct {
+	callback         string
+	checkoutCallback string
+	code             string
+	state            string
+}
+
+func (c loginCreds) hasOAuthCreds() bool {
+	return c.callback != "" || c.code != "" || c.state != ""
+}
+
+func parseLoginCreds(creds map[string]string) (loginCreds, error) {
+	var (
+		parsed         loginCreds
+		hasCheckoutKey bool
+	)
 	for k, v := range creds {
 		switch k {
 		case "callback":
-			callback = strings.TrimSpace(v)
+			parsed.callback = strings.TrimSpace(v)
+		case "checkout_callback":
+			hasCheckoutKey = true
+			parsed.checkoutCallback = strings.TrimSpace(v)
 		case "code":
-			code = strings.TrimSpace(v)
+			parsed.code = strings.TrimSpace(v)
 		case "state":
-			stateParam = strings.TrimSpace(v)
+			parsed.state = strings.TrimSpace(v)
 		default:
-			return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, code, or state", k)
+			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, code, or state", k)
 		}
 	}
 
-	if callback != "" && code != "" {
-		return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")
+	if hasCheckoutKey && parsed.checkoutCallback == "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL is required")
 	}
-	if callback != "" && stateParam != "" {
-		return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "do not combine callback with separate state parameter")
+	if parsed.checkoutCallback != "" && parsed.hasOAuthCreds() {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with callback, code, or state")
+	}
+	if parsed.callback != "" && parsed.code != "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")
+	}
+	if parsed.callback != "" && parsed.state != "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "do not combine callback with separate state parameter")
+	}
+	if parsed.state != "" && parsed.callback == "" && parsed.code == "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "state requires code or callback")
 	}
 
-	hasCreds = callback != "" || code != "" || stateParam != ""
-	if stateParam != "" && callback == "" && code == "" {
-		return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "state requires code or callback")
+	return parsed, nil
+}
+
+func (s *Store) completeCheckoutStepUp(ctx context.Context, rawCallback string) (*shop.LoginResult, error) {
+	state, err := s.loadAuth()
+	if err != nil {
+		return nil, err
+	}
+	if state == nil || !state.isAuthenticated() {
+		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
 	}
 
-	return callback, code, stateParam, hasCreds, nil
+	cbURL, err := url.Parse(rawCallback)
+	if err != nil || (cbURL.Scheme != "http" && cbURL.Scheme != "https") || cbURL.Host == "" || cbURL.User != nil {
+		// Omit rawCallback so OAuth code/state parameters cannot leak into logs.
+		return nil, shop.Errorf(shop.ErrInvalidInput, "invalid checkout_callback URL")
+	}
+
+	if !isAllowedCartRedirect(nil, cbURL, s.allowedCheckoutBases()...) {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL host %q is not an allowed Rakuten checkout host", cbURL.Host)
+	}
+
+	rz, ra, rb, err := s.ensureCookies(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+
+	cs, err := s.newCartSession(rz, ra, rb, true)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := cs.followCheckoutCallback(ctx, cbURL); err != nil {
+		return nil, err
+	}
+
+	// Reload auth state under lock so we preserve any rotated tokens/nonces
+	// while persisting the absorbed checkout cookies.
+	s.mu.Lock()
+	latest, loadErr := s.loadAuthLocked()
+	if loadErr != nil {
+		s.mu.Unlock()
+		return nil, loadErr
+	}
+	if latest == nil || !latest.isAuthenticated() {
+		s.mu.Unlock()
+		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
+	}
+	latest.CheckoutCookies = cs.exportCookies()
+	if err := s.saveAuthLocked(latest); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	account := accountInfoFromState(latest)
+	s.mu.Unlock()
+
+	return &shop.LoginResult{
+		Authenticated: true,
+		Account:       account,
+	}, nil
 }
 
 func (s *Store) startChallengeLocked(now time.Time) (*shop.LoginResult, error) {

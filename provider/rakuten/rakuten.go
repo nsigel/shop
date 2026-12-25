@@ -186,10 +186,15 @@ func (s *Store) Cart() shop.Cart { return s.cart }
 // Capabilities returns Rakuten's supported feature set.
 func (s *Store) Capabilities() shop.Capabilities {
 	return shop.Capabilities{
-		Search:   true,
-		Reviews:  true,
-		Offers:   true,
-		Variants: true,
-		Cart:     true,
+		Search:          true,
+		Reviews:         true,
+		Offers:          true,
+		Variants:        true,
+		Cart:            true,
+		Checkout:        true,
+		Addresses:       true,
+		PaymentMethods:  true,
+		ShippingOptions: true,
+		Coupons:         true,
 	}
 }
