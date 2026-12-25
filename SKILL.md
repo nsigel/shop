@@ -30,16 +30,20 @@ shop login amazon
 # → .authenticated = true
 ```
 
-Rakuten Ichiba (`--store rakuten` / `rakuten.co.jp`): catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) need no login; account/cart/checkout commands use RIAM OAuth 2.0 + PKCE + Ed25519 DPoP:
+Rakuten Ichiba (`--store rakuten` / `rakuten.co.jp`): catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) need no login; account/cart/checkout commands use Rakuten's RIAM OAuth 2.0 PKCE + DPoP flow:
 
 ```bash
-# 1. Start — open .challenge.url in a browser
-shop login rakuten
+# Desktop (recommended — launches Chromium directly to Rakuten, captures the redirect automatically, and closes the window):
+shop login rakuten browser=true
 
-# 2. Complete — pass the jp.co.rakuten.android:// redirect URL (from address bar or DevTools Network tab)
+# Non-interactive / headless — returns OAuth challenge URL, then complete with callback URL:
+shop login rakuten
 shop login rakuten callback='<redirect-url>'
 
-# 3. Checkout step-up — only when checkout/addresses/payments/order place returns auth_expired with details.checkoutAuthUrl
+# Re-authenticate an expired session:
+shop login rakuten force=true
+
+# Checkout step-up (only if silent SSO isn't cached and checkout returns auth_expired with details.checkoutAuthUrl):
 shop login rakuten checkout_callback='<redirect-url>'
 ```
 

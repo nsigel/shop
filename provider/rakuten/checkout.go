@@ -3,6 +3,7 @@ package rakuten
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -96,7 +97,10 @@ func (s *Store) initiateCheckoutSession(ctx context.Context, includeCart bool) (
 		return nil, err
 	}
 	if sess.step1.CheckoutUser != nil && !sess.step1.CheckoutUser.IsLoggedIn {
-		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; run 'shop login --store %s' again", s.handle)
+		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; %s", s.reloginHint())
+	}
+	if sess.auth != nil {
+		s.persistProfileFromOrdererBestEffort(sess.auth.SessionID, sess.step1.OrdererContactInfo)
 	}
 	if includeCart {
 		sess.cartContents = mapCartState(cartState)
@@ -104,11 +108,12 @@ func (s *Store) initiateCheckoutSession(ctx context.Context, includeCart bool) (
 	return sess, nil
 }
 
-func (s *Store) resolveCheckoutNavigationURL(cs *cartSession, rawTarget string) (string, error) {
+func (s *Store) resolveCheckoutNavigationURL(ctx context.Context, sess *checkoutSession, rawTarget string) (string, error) {
 	rawTarget = strings.TrimSpace(rawTarget)
 	if rawTarget == "" {
 		return "", shop.Errorf(shop.ErrStoreError, "empty rakuten checkout navigation target")
 	}
+	cs := sess.cs
 	cartOrigin := cs.cartOrigin
 	if cartOrigin == nil {
 		var err error
@@ -125,6 +130,14 @@ func (s *Store) resolveCheckoutNavigationURL(cs *cartSession, rawTarget string) 
 		return "", shop.Errorf(shop.ErrStoreError, "unsupported rakuten checkout navigation scheme %q", targetURL.Scheme)
 	}
 	if isRakutenAuthRedirect(targetURL, s.endpoints.authBaseURL, cartOrigin) {
+		ssoRes, ssoErr := s.resolveSilentSSO(ctx, sess.auth, targetURL, sess.cs)
+		if ssoErr == nil {
+			s.persistSilentSSOCookies(sess.auth, ssoRes, sess.cs)
+			return ssoRes.callbackURL, nil
+		}
+		if !errors.Is(ssoErr, errSilentSSOInteractive) {
+			return "", ssoErr
+		}
 		return "", shop.Errorf(
 			shop.ErrAuthExpired,
 			"rakuten checkout step-up authentication required; open checkoutAuthUrl and run 'shop login --store %s checkout_callback=<redirect-url>'",
@@ -174,14 +187,16 @@ func (s *Store) Checkout(ctx context.Context, opts *shop.CheckoutOpts) (*shop.Ch
 	checkoutID := generateCheckoutID(cartHash)
 	cr := mapStep1CheckoutResult(checkoutID, sess)
 
-	var accountID string
+	var accountID, sessionID string
 	if sess.auth != nil {
 		accountID = strings.TrimSpace(sess.auth.IDTokenSub)
+		sessionID = strings.TrimSpace(sess.auth.SessionID)
 	}
 
 	state := &checkoutState{
 		CheckoutID:      checkoutID,
 		AccountID:       accountID,
+		SessionID:       sessionID,
 		CartHash:        cartHash,
 		ShopIDs:         sess.shopIDs,
 		PrimaryShopID:   sess.primaryShopID,
@@ -217,19 +232,19 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 		return nil, err
 	}
 
-	currentAuth, err := s.loadAuthenticatedAuth()
-	if err != nil {
-		return nil, err
-	}
-	savedAccountID, currentAccountID := strings.TrimSpace(saved.AccountID), strings.TrimSpace(currentAuth.IDTokenSub)
-	if (savedAccountID != "" || currentAccountID != "") && savedAccountID != currentAccountID {
-		return nil, shop.Errorf(shop.ErrAuthExpired, "checkout session belongs to a different Rakuten account; run 'shop checkout' again")
-	}
-
-	// Cart-change guard: re-verify live cart and reuse freshAuth without a redundant ensureCookies call.
+	// Cart-change guard: re-verify live cart and reuse freshAuth for both
+	// ownership binding and /order/commit without a redundant ensureCookies call.
 	cart, freshAuth, err := s.viewCartWithAuth(ctx)
 	if err != nil {
 		return nil, err
+	}
+	savedAccountID, currentAccountID := strings.TrimSpace(saved.AccountID), strings.TrimSpace(freshAuth.IDTokenSub)
+	if (savedAccountID != "" || currentAccountID != "") && savedAccountID != currentAccountID {
+		return nil, shop.Errorf(shop.ErrAuthExpired, "checkout session belongs to a different Rakuten account; run 'shop checkout' again")
+	}
+	savedSessionID, currentSessionID := strings.TrimSpace(saved.SessionID), strings.TrimSpace(freshAuth.SessionID)
+	if (savedSessionID != "" || currentSessionID != "") && savedSessionID != currentSessionID {
+		return nil, shop.Errorf(shop.ErrAuthExpired, "checkout session belongs to a previous Rakuten login; run 'shop checkout' again")
 	}
 	if cart == nil || len(cart.Items) == 0 {
 		return nil, shop.Errorf(shop.ErrCartEmpty, "cart is empty")
@@ -301,7 +316,6 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 	if len(orderNumbers) > 0 {
 		orderID = orderNumbers[0]
 	}
-	_ = s.deleteCheckout(checkoutID)
 
 	order := &shop.Order{
 		OrderID:         orderID,
@@ -315,7 +329,9 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 	if len(orderNumbers) > 1 {
 		order.Attributes = map[string]any{"orderNumbers": orderNumbers}
 	}
+	// Persist the placed order record before deleting the checkout preview.
 	_ = s.saveOrder(order, checkoutID, orderNumbers)
+	_ = s.deleteCheckout(checkoutID)
 
 	return order, nil
 }
@@ -581,7 +597,7 @@ func (s *Store) applyMutationResponse(ctx context.Context, sess *checkoutSession
 	if target == "" {
 		return nil, nil
 	}
-	nextURL, err := s.resolveCheckoutNavigationURL(sess.cs, target)
+	nextURL, err := s.resolveCheckoutNavigationURL(ctx, sess, target)
 	if err != nil {
 		return nil, err
 	}
@@ -591,10 +607,37 @@ func (s *Store) applyMutationResponse(ctx context.Context, sess *checkoutSession
 		return nil, err
 	}
 	if navState.CheckoutUser != nil && !navState.CheckoutUser.IsLoggedIn {
-		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; run 'shop login --store %s' again", s.handle)
+		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; %s", s.reloginHint())
 	}
 	mergeStep1State(sess.step1, &navState)
 	return &navState, nil
+}
+
+func (s *Store) persistProfileFromOrdererBestEffort(expectedSessionID string, info *step1OrdererContactInfo) {
+	if info == nil {
+		return
+	}
+	email := strings.TrimSpace(info.EmailAddress)
+	var name string
+	if info.BillingAddress != nil {
+		name = strings.TrimSpace(strings.TrimSpace(info.BillingAddress.LastName) + " " + strings.TrimSpace(info.BillingAddress.FirstName))
+	}
+	if email == "" && name == "" {
+		return
+	}
+
+	s.updateAuthIfSessionMatches(expectedSessionID, func(latest *authState) bool {
+		changed := false
+		if latest.Email == "" && email != "" {
+			latest.Email = email
+			changed = true
+		}
+		if latest.AccountName == "" && name != "" {
+			latest.AccountName = name
+			changed = true
+		}
+		return changed
+	})
 }
 
 func mergeStep1State(dst, src *step1StatePayload) {
@@ -687,6 +730,9 @@ func mergeStep1State(dst, src *step1StatePayload) {
 	}
 	if src.PointsUsage != nil {
 		dst.PointsUsage = src.PointsUsage
+	}
+	if src.OrdererContactInfo != nil {
+		dst.OrdererContactInfo = src.OrdererContactInfo
 	}
 	if src.CheckoutMessages != nil {
 		dst.CheckoutMessages = src.CheckoutMessages
@@ -946,7 +992,7 @@ func mapStep1CheckoutResult(checkoutID string, sess *checkoutSession) *shop.Chec
 	addSub := func(sub step1ShopItemSubtotal) {
 		hasSubtotals = true
 		subtotalYen += int64(sub.ItemTotalPrice)
-		shippingYen += int64(sub.ShippingFee)
+		shippingYen += cmp.Or(int64(sub.ShippingFee), int64(sub.Fee))
 		taxYen += int64(sub.Tax)
 		couponDiscountYen += int64(sub.CouponDiscount)
 		pointDiscountYen += int64(sub.PointDiscount)

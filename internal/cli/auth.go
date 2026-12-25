@@ -2,11 +2,14 @@ package cli
 
 import (
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/saucesteals/shop"
 )
+
+const defaultInteractiveLoginTimeout = 5 * time.Minute
 
 func (c *CLI) newLoginCmd() *cobra.Command {
 	return &cobra.Command{
@@ -36,6 +39,12 @@ Examples:
 					return shop.Errorf(shop.ErrInvalidInput, "unexpected argument %q; credentials must be in key=value format", arg)
 				}
 				creds[k] = v
+			}
+
+			// Give interactive browser logins enough time for password/2FA/passkeys
+			// when using the default 30s timeout and no direct credential args were passed.
+			if !cmd.Flags().Changed("timeout") && c.timeout == 30*time.Second && (len(creds) == 0 || creds["browser"] == "true") {
+				c.timeout = defaultInteractiveLoginTimeout
 			}
 
 			ctx, cancel, s, err := c.resolveStore(cmd)

@@ -159,7 +159,7 @@ The Amazon provider speaks **TVSS** (TV Shopping Service) — the internal API b
 
 ### Rakuten Ichiba Provider
 
-The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` / `mobileapp-gateway.rakuten.co.jp`) and Checkout JSON UI-API (`(ui-api|sp).cart.step.rakuten.co.jp`).
+The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` / `mobileapp-gateway.rakuten.co.jp`), web direct cart-add (`direct.step.rakuten.co.jp`), and Cart & Checkout JSON UI-API (`(ui-api|sp).cart.step.rakuten.co.jp`) over a browser-impersonating `mimic` transport.
 
 ```
 ┌──────────┐   RIAM OIDC + PKCE + DPoP   ┌─────────────────────────────┐
@@ -168,18 +168,18 @@ The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-
 │   shop   │      Mobile BFF (JSON)      ┌─────────────────────────────┐
 │   CLI    │ ◄─────────────────────────► │  app-ichiba / mobileapp BFF │
 │          │                             └─────────────────────────────┘
-│          │    Cart & Checkout UI-API   ┌─────────────────────────────┐
-│          │ ◄─────────────────────────► │  (ui-api|sp).cart.step...   │
+│          │  Cart & Checkout Web APIs   ┌─────────────────────────────┐
+│          │ ◄─────────────────────────► │  (direct|ui-api|sp).step... │
 └──────────┘                             └─────────────────────────────┘
 ```
 
-**Authentication** uses RIAM OIDC Authorization Code + PKCE S256 + Ed25519 DPoP with rotating refresh tokens and automatic `Rz`/`Ra`/`Rb` session cookie minting. Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout operations require `shop login rakuten`.
+**Authentication** uses RIAM OAuth 2.0 PKCE + Ed25519 DPoP with optional local Chromium CDP capture on desktop (or manual `callback=` on headless machines). Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout operations require `shop login rakuten`.
 
 ### The approach
 
 - **No API keys** — stores don't offer public product APIs. We don't need them.
 - **Structured output** — API and HTML responses are normalized into JSON for scripts and agents.
-- **No browser** — No Puppeteer, no Playwright, no headless Chrome. Just HTTP.
+- **Direct HTTP** — all catalog, cart, and checkout calls use direct HTTP (no scraping browsers); a local browser is only used optionally during interactive Rakuten login.
 - **Native auth** — authenticated as a real device on your account, per-provider.
 
 ---
@@ -271,14 +271,13 @@ shop product 2643088989483257 --store facebook
 Full shopping support for `rakuten.co.jp` (`--store rakuten` or `rakuten.co.jp`) with whole-JPY pricing.
 
 - **Product IDs**: `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>`.
-- **Auth**: run `shop login rakuten`, open the returned URL, and pass the `jp.co.rakuten.android://` redirect URL (from the address bar or DevTools Network tab) to `shop login rakuten callback='<redirect-url>'`. If `checkout`, `addresses`, `payments`, or `order place` returns `auth_expired` with `details.checkoutAuthUrl`, open it and run `shop login rakuten checkout_callback='<redirect-url>'`.
+- **Auth**: run `shop login rakuten` in an interactive terminal (or `shop login rakuten browser=true`) to sign in via a local Chromium window—`shop` captures Rakuten's OAuth redirect automatically, closes the window, and saves the SSO session for seamless checkout. On headless/non-TTY machines, `shop login rakuten` returns the OAuth challenge URL for `shop login rakuten callback='<redirect-url>'`. Pass `force=true` (or `browser=true`) to re-authenticate an expired session.
 - **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` returns `not_supported`.
 - **Reviews & offers**: reviews support `--sort recent|helpful|rating` (max `--page-size 30`, max `--page 100`). `shop offers` discovers competing shops by JAN code sorted by price + shipping, falling back to the primary shop.
 - **Checkout**: `addresses` and `payments` require an item in the cart. Pass `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven) to `--payment`, `<methodId>:<carrierId>` to `--shipping`, and codes from `attributes.availableCoupons` to `--coupon`. 3DS2 challenges return `store_error` with `details.requires3DS` and `details.redirectUrl`.
 
 ```bash
 shop login rakuten
-shop login rakuten callback='<redirect-url>'
 
 shop search "matcha" --store rakuten --min-price 1000 --filter free_shipping=true
 shop product 400231:10000209@20478 --store rakuten

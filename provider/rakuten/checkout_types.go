@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/html"
 )
 
 const (
@@ -15,6 +17,7 @@ const (
 	checkoutClientHeight      = 844
 	paymentMethodIDCreditCard = "1"
 	maxMessageDepth           = 16
+	maxWarningRunes           = 240
 )
 
 // jpPrefectures maps official JIS X 0401 prefecture codes (1..47) to English
@@ -67,7 +70,18 @@ type step1StatePayload struct {
 	PaymentInfo          *step1PaymentInfo                  `json:"paymentInfo,omitempty"`
 	ShopCoupons          map[string][]step1Coupon           `json:"shopCoupons,omitempty"`
 	PointsUsage          *step1PointsUsage                  `json:"pointsUsage,omitempty"`
+	OrdererContactInfo   *step1OrdererContactInfo           `json:"ordererContactInfo,omitempty"`
 	CheckoutMessages     step1Messages                      `json:"checkoutMessages,omitempty"`
+}
+
+type step1OrdererContactInfo struct {
+	EmailAddress   string             `json:"emailAddress,omitempty"`
+	BillingAddress *step1OrdererAddr  `json:"billingAddress,omitempty"`
+}
+
+type step1OrdererAddr struct {
+	LastName  string `json:"lastName,omitempty"`
+	FirstName string `json:"firstName,omitempty"`
 }
 
 func (p *step1StatePayload) hasInlineStep1State() bool {
@@ -153,6 +167,7 @@ type step1ShopItemSubtotal struct {
 	ItemTotalPrice flexInt64 `json:"itemTotalPrice,omitempty"`
 	PaymentAmount  flexInt64 `json:"paymentAmount,omitempty"`
 	ShippingFee    flexInt64 `json:"shippingFee,omitempty"`
+	Fee            flexInt64 `json:"fee,omitempty"`
 	PointValue     flexInt64 `json:"pointValue,omitempty"`
 	CouponDiscount flexInt64 `json:"couponDiscount,omitempty"`
 	PointDiscount  flexInt64 `json:"pointDiscount,omitempty"`
@@ -285,7 +300,7 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 		if err := json.Unmarshal(b, &s); err != nil {
 			return err
 		}
-		if s = strings.TrimSpace(s); s != "" {
+		if s = sanitizeCheckoutWarning(s); s != "" {
 			*out = append(*out, s)
 		}
 	case '[':
@@ -303,15 +318,14 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 		if err := json.Unmarshal(b, &obj); err != nil {
 			return err
 		}
-		// Treat objects carrying a leaf string message field as message records
-		// so sibling metadata fields (code/type/severity) are not emitted.
+		// Leaf message records: emit only the message text, never sibling metadata.
 		isLeafMsg := false
 		for _, field := range []string{"message", "text", "description", "errorMessage"} {
 			if trimmed := bytes.TrimSpace(obj[field]); len(trimmed) > 0 && trimmed[0] == '"' {
 				isLeafMsg = true
 				var s string
 				if json.Unmarshal(trimmed, &s) == nil {
-					if s = strings.TrimSpace(s); s != "" {
+					if s = sanitizeCheckoutWarning(s); s != "" {
 						*out = append(*out, s)
 						return nil
 					}
@@ -321,13 +335,81 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 		if isLeafMsg {
 			return nil
 		}
+		// Rakuten feature message cards: {"level": "info", "ellipsis": false, "messages": [...]}.
+		if msgs := bytes.TrimSpace(obj["messages"]); len(msgs) > 0 && msgs[0] == '[' {
+			return collectMessageTexts(msgs, depth+1, out)
+		}
+		// Recurse only into nested containers (arrays/objects), skipping stray
+		// scalar metadata strings (level/type/icon/url/title/code/id/status).
 		for _, k := range slices.Sorted(maps.Keys(obj)) {
-			if err := collectMessageTexts(obj[k], depth+1, out); err != nil {
+			val := bytes.TrimSpace(obj[k])
+			if len(val) == 0 || (val[0] != '[' && val[0] != '{') {
+				continue
+			}
+			if err := collectMessageTexts(val, depth+1, out); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// sanitizeCheckoutWarning strips HTML and Rakuten <Rat .../> tracking tags,
+// collapses whitespace, drops empty/URL-only strings, and caps verbose shop
+// policy walls so CLI JSON and --text warnings remain scannable.
+func sanitizeCheckoutWarning(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var text string
+	if strings.ContainsAny(raw, "<&") {
+		var sb strings.Builder
+		tok := html.NewTokenizer(strings.NewReader(raw))
+		skipDepth := 0
+		for {
+			tt := tok.Next()
+			if tt == html.ErrorToken {
+				break
+			}
+			switch tt {
+			case html.StartTagToken:
+				name, _ := tok.TagName()
+				if bytes.EqualFold(name, []byte("script")) || bytes.EqualFold(name, []byte("style")) {
+					skipDepth++
+				} else if bytes.EqualFold(name, []byte("br")) || bytes.EqualFold(name, []byte("p")) {
+					sb.WriteByte(' ')
+				}
+			case html.SelfClosingTagToken:
+				name, _ := tok.TagName()
+				if bytes.EqualFold(name, []byte("br")) {
+					sb.WriteByte(' ')
+				}
+			case html.EndTagToken:
+				name, _ := tok.TagName()
+				if (bytes.EqualFold(name, []byte("script")) || bytes.EqualFold(name, []byte("style"))) && skipDepth > 0 {
+					skipDepth--
+				}
+			case html.TextToken:
+				if skipDepth == 0 {
+					sb.Write(tok.Text())
+				}
+			}
+		}
+		text = sb.String()
+	} else {
+		text = raw
+	}
+
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" || strings.HasPrefix(text, "http://") || strings.HasPrefix(text, "https://") {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) > maxWarningRunes {
+		return strings.TrimSpace(string(runes[:maxWarningRunes-1])) + "…"
+	}
+	return text
 }
 
 // --- Mutation & Commit Wire Types ---

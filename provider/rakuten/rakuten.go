@@ -1,5 +1,6 @@
 // Package rakuten implements the shop.Provider interface for Rakuten Ichiba
-// (rakuten.co.jp) using its mobile BFF and RIAM OAuth 2.0 + DPoP authentication.
+// (rakuten.co.jp) using its mobile BFF for catalog discovery and Rakuten's web
+// cart/checkout flow over mimic browser TLS/HTTP2 impersonation.
 package rakuten
 
 import (
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/saucesteals/mimic"
+	"github.com/saucesteals/mimic/chromium"
+
 	"github.com/saucesteals/shop"
 )
 
@@ -17,6 +21,8 @@ const (
 	providerName    = "rakuten"
 	canonicalDomain = "rakuten.co.jp"
 	httpTimeout     = 30 * time.Second
+
+	mimicChromeVersion = "136.0.0.0"
 )
 
 func init() {
@@ -46,18 +52,22 @@ var supportedHosts = map[string]struct{}{
 // services. Defaults point to production and can be overridden in tests.
 type endpoints struct {
 	authBaseURL        string
+	memberIDBaseURL    string
 	guestBFFBaseURL    string
 	authedBFFBaseURL   string
 	cartBaseURL        string
+	cartAddURL         string
 	checkoutAPIBaseURL string
 }
 
 func defaultEndpoints() endpoints {
 	return endpoints{
 		authBaseURL:        "https://login.account.rakuten.com",
+		memberIDBaseURL:    "https://member.id.rakuten.co.jp",
 		guestBFFBaseURL:    "https://app-ichiba-gateway.rakuten.co.jp/mobile-bff/",
 		authedBFFBaseURL:   "https://mobileapp-gateway.rakuten.co.jp/mobile-bff/",
 		cartBaseURL:        "https://sp.cart.step.rakuten.co.jp",
+		cartAddURL:         "https://direct.step.rakuten.co.jp/rms/mall/cartAdd/",
 		checkoutAPIBaseURL: "https://ui-api.cart.step.rakuten.co.jp",
 	}
 }
@@ -117,12 +127,17 @@ func rakutenHandle(handle string) bool {
 }
 
 // New creates a Rakuten Ichiba Store using configDir for auth state I/O and
-// client for HTTP requests. A nil client uses a cloned default transport with
-// httpTimeout. A supplied client is shallow-copied and never mutated.
+// client for HTTP requests. A nil client uses a browser-impersonating mimic
+// transport with httpTimeout. A supplied client is shallow-copied and never
+// mutated.
 func New(configDir string, client *http.Client) (*Store, error) {
 	if client == nil {
+		tr, err := defaultMimicTransport()
+		if err != nil {
+			return nil, shop.Errorf(shop.ErrInternal, "init rakuten http transport: %v", err)
+		}
 		client = &http.Client{
-			Transport: http.DefaultTransport.(*http.Transport).Clone(),
+			Transport: tr,
 			Timeout:   httpTimeout,
 		}
 	} else {
@@ -149,6 +164,31 @@ func New(configDir string, client *http.Client) (*Store, error) {
 	s.cart = &cartImpl{store: s}
 
 	return s, nil
+}
+
+// defaultMimicTransport reuses one shared browser-impersonating transport pool
+// across Store instances created with a nil *http.Client.
+var defaultMimicTransport = sync.OnceValues(newMimicTransport)
+
+func newMimicTransport() (mimic.Transport, error) {
+	profile, err := chromium.New(chromium.Config{
+		Brand:    chromium.Chrome,
+		Version:  mimicChromeVersion,
+		Platform: chromium.Android,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var base *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		base = dt.Clone()
+	} else {
+		base = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	return mimic.NewTransport(mimic.Config{
+		Profile: profile,
+		HTTP:    base,
+	})
 }
 
 // Store implements shop.Store for Rakuten Ichiba.

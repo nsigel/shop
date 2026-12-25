@@ -35,6 +35,7 @@ const (
 // without mutating Store.client or leaking cookies to foreign domains.
 type cartSession struct {
 	store        *Store
+	auth         *authState
 	cookies      map[cookieKey]sessionCookie
 	csrfToken    string
 	tabID        string
@@ -46,10 +47,21 @@ type cartSession struct {
 
 type cartStatePayload struct {
 	CheckoutUser      *cartCheckoutUser               `json:"checkoutUser,omitempty"`
+	User              *cartCheckoutUser               `json:"user,omitempty"`
 	ShopDisplayOrder  *cartShopDisplayOrder           `json:"shopDisplayOrder,omitempty"`
 	Shops             map[string]cartShop             `json:"shops,omitempty"`
 	ShopItems         map[string]cartShopItems        `json:"shopItems,omitempty"`
 	ShopItemSubtotals map[string]cartShopItemSubtotal `json:"shopItemSubtotals,omitempty"`
+}
+
+func (p *cartStatePayload) isLoggedIn() bool {
+	if p == nil {
+		return false
+	}
+	if p.CheckoutUser != nil {
+		return p.CheckoutUser.IsLoggedIn
+	}
+	return p.User != nil && p.User.IsLoggedIn
 }
 
 func (p *cartStatePayload) hasCartState() bool {
@@ -133,7 +145,7 @@ func (s *Store) bootstrapCartSession(ctx context.Context) (*cartSession, *cartSt
 
 	cs := s.newCartSession(auth, true)
 	state, err := cs.loadCartState(ctx)
-	if err == nil && state != nil && state.CheckoutUser != nil && state.CheckoutUser.IsLoggedIn {
+	if err == nil && state.isLoggedIn() {
 		return cs, state, auth, nil
 	}
 	if err != nil && !shop.IsAuthExpired(err) {
@@ -150,8 +162,8 @@ func (s *Store) bootstrapCartSession(ctx context.Context) (*cartSession, *cartSt
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if state == nil || state.CheckoutUser == nil || !state.CheckoutUser.IsLoggedIn {
-		return nil, nil, nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; run 'shop login --store %s' again", s.handle)
+	if !state.isLoggedIn() {
+		return nil, nil, nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; %s", s.reloginHint())
 	}
 	return cs, state, auth, nil
 }
@@ -178,6 +190,7 @@ func (s *Store) initCartSession(tabID string) *cartSession {
 
 func (s *Store) newCartSession(auth *authState, includePersistedCheckoutCookies bool) *cartSession {
 	cs := s.initCartSession(newUUIDv4())
+	cs.auth = auth
 	if includePersistedCheckoutCookies && auth != nil {
 		now := s.now()
 		for _, c := range auth.CheckoutCookies {
@@ -217,6 +230,7 @@ func (cs *cartSession) loadCartState(ctx context.Context) (*cartStatePayload, er
 // headers on every hop, and enforcing host/auth-redirect safety.
 func (cs *cartSession) doPageGet(ctx context.Context, startURL *url.URL, accept, label string, authErrCode shop.ErrorCode, trackReceived bool) ([]byte, map[cookieKey]bool, error) {
 	currentURL := startURL
+	triedSilentSSO := false
 	var receivedKeys map[cookieKey]bool
 	if trackReceived {
 		receivedKeys = make(map[cookieKey]bool)
@@ -227,7 +241,7 @@ func (cs *cartSession) doPageGet(ctx context.Context, startURL *url.URL, accept,
 		if err != nil {
 			return nil, nil, shop.Errorf(shop.ErrInternal, "build %s request (%s): %s", label, sanitizeURLForError(currentURL), sanitizeCallbackError(err))
 		}
-		req.Header.Set("User-Agent", ichibaAppUserAgent)
+		req.Header.Set("User-Agent", webUserAgent)
 		req.Header.Set("Accept-Language", "ja-JP")
 		req.Header.Set("Accept", accept)
 		if hdr := cs.cookieHeaderForURL(currentURL); hdr != "" {
@@ -265,6 +279,19 @@ func (cs *cartSession) doPageGet(ctx context.Context, startURL *url.URL, accept,
 				return nil, nil, shop.Errorf(shop.ErrStoreError, "%s invalid redirect URL (%s): %s", label, sanitizeURLForError(currentURL), sanitizeCallbackError(parseErr))
 			}
 			if isRakutenAuthRedirect(nextURL, cs.store.endpoints.authBaseURL, startURL) {
+				if authErrCode == shop.ErrAuthExpired && !triedSilentSSO && cs.auth != nil {
+					triedSilentSSO = true
+					ssoRes, ssoErr := cs.store.resolveSilentSSO(ctx, cs.auth, nextURL, cs)
+					if ssoErr == nil {
+						cs.store.persistSilentSSOCookies(cs.auth, ssoRes, cs)
+						if cbURL, cbErr := url.Parse(ssoRes.callbackURL); cbErr == nil {
+							currentURL = cbURL
+							continue
+						}
+					} else if !errors.Is(ssoErr, errSilentSSOInteractive) {
+						return nil, nil, ssoErr
+					}
+				}
 				if authErrCode == shop.ErrAuthExpired {
 					return nil, nil, shop.Errorf(shop.ErrAuthExpired, "%s redirected to auth host %q; session expired", label, nextURL.Host).
 						WithDetails(map[string]any{"checkoutAuthUrl": nextURL.String()})
@@ -373,7 +400,7 @@ func (cs *cartSession) doUIAPI(ctx context.Context, method, path string, body an
 	req.Header.Set("x-co-request-id", newUUIDv4())
 	req.Header.Set("Origin", originFromURL(referer))
 	req.Header.Set("Referer", referer)
-	req.Header.Set("User-Agent", ichibaAppUserAgent)
+	req.Header.Set("User-Agent", webUserAgent)
 	req.Header.Set("Accept-Language", "ja-JP")
 	if useTabID && cs.tabID != "" {
 		req.Header.Set("x-client-tab-id", cs.tabID)

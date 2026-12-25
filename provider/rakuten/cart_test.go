@@ -82,7 +82,7 @@ const (
 		`"shopItems":{"100":{"itemDisplayOrder":["OL-100"],"items":{"OL-100":{"orderLineId":"OL-100","itemId":10,"itemName":"One","price":1000,"quantity":1}}}},` +
 		`"shopItemSubtotals":{"100":{"itemTotalPrice":1000,"itemTotalCount":1}}}`
 
-	basketAddOKBody = `{"basketWrapperInfo":{"data":{"actionResults":[{"service":"addItem","response":{"resultCode":"0"}},{"service":"createCartSessionKey","response":{"resultCode":"0","sessionKey":"sk-1"}}]}}}`
+	directCartAddOKBody = `{"addItemMessage":true,"cartURL":null,"dialogTitle":"","resultCode":"0","resultMessage":"現在買い物かごには以下の商品が入っています"}`
 )
 
 type mockCartEnv struct {
@@ -111,6 +111,7 @@ func newMockCartEnv(t *testing.T, extraCookies ...storedCookie) *mockCartEnv {
 	s.endpoints.guestBFFBaseURL = e.srv.URL + "/guest/mobile-bff/"
 	s.endpoints.authedBFFBaseURL = e.srv.URL + "/authed/mobile-bff/"
 	s.endpoints.cartBaseURL = e.srv.URL
+	s.endpoints.cartAddURL = e.srv.URL + "/rms/mall/cartAdd/"
 	s.endpoints.checkoutAPIBaseURL = e.srv.URL
 	e.store = s
 	return e
@@ -138,7 +139,7 @@ func (e *mockCartEnv) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "unexpected guest BFF call", http.StatusInternalServerError)
 
-	case strings.HasPrefix(r.URL.Path, "/authed/mobile-bff/"):
+	case r.URL.Path == "/rms/mall/cartAdd/":
 		e.mu.Lock()
 		e.addCalls++
 		fn := e.onAdd
@@ -147,7 +148,8 @@ func (e *mockCartEnv) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			fn(w, r)
 			return
 		}
-		writeBFF(w, 0, "SUCCESS", basketAddOKBody)
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		_, _ = w.Write([]byte(directCartAddOKBody))
 
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/cart/shops/"):
 		e.mu.Lock()
@@ -182,17 +184,26 @@ func (e *mockCartEnv) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func TestCartAdd(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("explicit variant trims whitespace, sends wire envelope, returns Cart.View", func(t *testing.T) {
+	t.Run("explicit variant trims whitespace, sends web directCartAdd form with cookies, returns Cart.View", func(t *testing.T) {
 		env := newMockCartEnv(t)
-		var gotAuth string
-		var gotBody map[string]any
+		var gotCookie string
+		var gotForm map[string]string
 		env.onAdd = func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/authed/mobile-bff/direct/basketwrapper/add/v2" {
+			if r.URL.Path != "/rms/mall/cartAdd/" {
 				t.Errorf("unexpected add path: %s", r.URL.Path)
 			}
-			gotAuth = r.Header.Get("Authorization")
-			gotBody = decodeReq(t, r)
-			writeBFF(w, 0, "SUCCESS", basketAddOKBody)
+			_ = r.ParseForm()
+			gotCookie = r.Header.Get("Cookie")
+			gotForm = map[string]string{
+				"device":          r.Form.Get("device"),
+				"shopid":          r.Form.Get("shopid"),
+				"itemid":          r.Form.Get("itemid"),
+				"units":           r.Form.Get("units"),
+				"variant_id":      r.Form.Get("variant_id"),
+				"response_encode": r.Form.Get("response_encode"),
+			}
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			_, _ = w.Write([]byte(directCartAddOKBody))
 		}
 		env.onCart = func(w http.ResponseWriter, _ *http.Request, _ int) {
 			_, _ = w.Write([]byte(renderCartHTML(t, `{"checkoutUser":{"isLoggedIn":true},"shopDisplayOrder":{"cart":["400231"]},"shops":{"400231":{"shopId":400231,"shopName":"Matcha Shop"}},"shopItems":{"400231":{"itemDisplayOrder":["OL-1"],"items":{"OL-1":{"orderLineId":"OL-1","itemId":10000209,"itemName":"宇治抹茶","itemUrl":"https://item.rakuten.co.jp/matcha/uji/?variantId=20478","price":1980,"quantity":2}}}},"shopItemSubtotals":{"SUM":{"itemTotalPrice":3960}}}`, "tok-1")))
@@ -202,23 +213,19 @@ func TestCartAdd(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Cart.Add() error: %v", err)
 		}
-		p := featParams(gotBody, "basketWrapperInfo")
-		actions := p["actions"].([]any)
-		req := actions[0].(map[string]any)["request"].(map[string]any)
-		if env.guestCalls != 0 || env.addCalls != 1 || gotAuth != "Bearer at-valid-1" ||
-			p["clientCode"] != float64(105) || len(actions) != 2 ||
-			req["shopId"] != float64(400231) || req["itemId"] != float64(10000209) ||
-			req["variantId"] != "20478" || req["units"] != float64(2) {
-			t.Fatalf("wire mismatch: guest=%d add=%d auth=%q params=%+v", env.guestCalls, env.addCalls, gotAuth, p)
+		if env.guestCalls != 0 || env.addCalls != 1 || !strings.Contains(gotCookie, "Rz=rz-val-1") ||
+			gotForm["device"] != "sp" || gotForm["shopid"] != "400231" || gotForm["itemid"] != "10000209" ||
+			gotForm["variant_id"] != "20478" || gotForm["units"] != "2" || gotForm["response_encode"] != "utf8" {
+			t.Fatalf("wire mismatch: guest=%d add=%d cookie=%q form=%+v", env.guestCalls, env.addCalls, gotCookie, gotForm)
 		}
 		if len(contents.Items) != 1 || contents.Items[0].Product.ID != "400231:10000209@20478" || contents.Subtotal != jpy(3960) {
 			t.Fatalf("unexpected cart: %+v", contents)
 		}
 	})
 
-	t.Run("auto-resolves default variant preferring in-stock over backorder, and ErrOutOfStock when none", func(t *testing.T) {
+	t.Run("auto-resolves default variant, omits variant_id for single-SKU normal items, retries P0301, and ErrOutOfStock", func(t *testing.T) {
 		env := newMockCartEnv(t)
-		var sentVariant string
+		var sentVariants []string
 		env.onGuest = func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/guest/mobile-bff/itemscreen/get/v16" {
 				t.Errorf("unexpected guest path: %s", r.URL.Path)
@@ -226,12 +233,40 @@ func TestCartAdd(t *testing.T) {
 			writeBFF(w, 0, "SUCCESS", `{"itemInfo":{"data":{"title":"Jacket","availability":1,"inventoryType":2,"variants":[{"skuId":"sku-oos","quantity":0,"backOrderFlag":false},{"skuId":"sku-backorder","quantity":0,"backOrderFlag":true},{"skuId":"sku-instock","quantity":3,"backOrderFlag":false}]}}}`)
 		}
 		env.onAdd = func(w http.ResponseWriter, r *http.Request) {
-			sentVariant = featParams(decodeReq(t, r), "basketWrapperInfo")["actions"].([]any)[0].(map[string]any)["request"].(map[string]any)["variantId"].(string)
-			writeBFF(w, 0, "SUCCESS", basketAddOKBody)
+			_ = r.ParseForm()
+			sentVariants = append(sentVariants, r.Form.Get("variant_id"))
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			_, _ = w.Write([]byte(directCartAddOKBody))
 		}
 
-		if _, err := env.store.Cart().Add(ctx, "400231:10000209", 1, nil); err != nil || sentVariant != "sku-instock" {
-			t.Fatalf("Add auto-variant = %v, variant=%q, want sku-instock", err, sentVariant)
+		if _, err := env.store.Cart().Add(ctx, "400231:10000209", 1, nil); err != nil || len(sentVariants) != 1 || sentVariants[0] != "sku-instock" {
+			t.Fatalf("Add auto-variant = %v, variants=%v, want [sku-instock]", err, sentVariants)
+		}
+
+		// Single-SKU normal inventory omits variant_id.
+		sentVariants = nil
+		env.onGuest = func(w http.ResponseWriter, _ *http.Request) {
+			writeBFF(w, 0, "SUCCESS", `{"itemInfo":{"data":{"title":"Pen","availability":1,"inventoryType":1,"variants":[{"skuId":"x89608","quantity":5}]}}}`)
+		}
+		if _, err := env.store.Cart().Add(ctx, "322832:10091731", 1, nil); err != nil || len(sentVariants) != 1 || sentVariants[0] != "" {
+			t.Fatalf("Add single-SKU = %v, variants=%v, want [\"\"]", err, sentVariants)
+		}
+
+		// Explicit @variantId on single-SKU normal item retries without variant_id on P0301.
+		sentVariants = nil
+		env.onAdd = func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			v := r.Form.Get("variant_id")
+			sentVariants = append(sentVariants, v)
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			if v != "" {
+				_, _ = w.Write([]byte(`{"resultCode":"P0301","resultMessage":"ショップにて商品情報が変更されたため"}`))
+				return
+			}
+			_, _ = w.Write([]byte(directCartAddOKBody))
+		}
+		if _, err := env.store.Cart().Add(ctx, "322832:10091731@x89608", 1, nil); err != nil || len(sentVariants) != 2 || sentVariants[0] != "x89608" || sentVariants[1] != "" {
+			t.Fatalf("Add single-SKU explicit retry = %v, variants=%v, want [x89608 \"\"]", err, sentVariants)
 		}
 
 		env.onGuest = func(w http.ResponseWriter, _ *http.Request) {
@@ -239,6 +274,52 @@ func TestCartAdd(t *testing.T) {
 		}
 		_, err := env.store.Cart().Add(ctx, "400231:10000209", 1, nil)
 		assertShopErrorCode(t, err, shop.ErrOutOfStock)
+
+		// Empty variants list must NOT match an explicit @variantId on P0301.
+		sentVariants = nil
+		env.onGuest = func(w http.ResponseWriter, _ *http.Request) {
+			writeBFF(w, 0, "SUCCESS", `{"itemInfo":{"data":{"title":"Empty Variants","availability":1,"inventoryType":1,"variants":[]}}}`)
+		}
+		env.onAdd = func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			sentVariants = append(sentVariants, r.Form.Get("variant_id"))
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			_, _ = w.Write([]byte(`{"resultCode":"P0301","resultMessage":"variant mismatch"}`))
+		}
+		_, err = env.store.Cart().Add(ctx, "322832:10091731@wrong-sku", 1, nil)
+		assertShopErrorCode(t, err, shop.ErrStoreError)
+		if len(sentVariants) != 1 {
+			t.Fatalf("expected 1 add attempt when variants empty, got %d (%v)", len(sentVariants), sentVariants)
+		}
+
+		// After resultCode=="0", an expired cart read must refresh and retry ONLY the read (never replay POST cartAdd).
+		var addCount, cartReadCount int
+		env.onAdd = func(w http.ResponseWriter, _ *http.Request) {
+			addCount++
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			_, _ = w.Write([]byte(directCartAddOKBody))
+		}
+		origCart := env.onCart
+		env.onCart = func(w http.ResponseWriter, r *http.Request, call int) {
+			cartReadCount++
+			if cartReadCount == 1 {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<html><script>window.__INITIAL_STATE__ = {"checkoutUser":{"isLoggedIn":false}};</script></html>`))
+				return
+			}
+			if origCart != nil {
+				origCart(w, r, call)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><script>window.__INITIAL_STATE__ = {"checkoutUser":{"isLoggedIn":true},"shopDisplayOrder":{"cart":[]},"shops":{},"shopItems":{},"shopItemSubtotals":{}};</script></html>`))
+		}
+		if _, err := env.store.Cart().Add(ctx, "400231:10000209@20478", 1, nil); err != nil {
+			t.Fatalf("Add with post-add cart read refresh failed: %v", err)
+		}
+		if addCount != 1 || cartReadCount != 2 {
+			t.Fatalf("addCount=%d cartReadCount=%d, want 1 add and 2 cart reads", addCount, cartReadCount)
+		}
 	})
 
 	t.Run("OfferID override and error mapping", func(t *testing.T) {
@@ -247,16 +328,18 @@ func TestCartAdd(t *testing.T) {
 		assertShopErrorCode(t, err, shop.ErrAuthRequired)
 
 		env := newMockCartEnv(t)
-		var req map[string]any
+		var gotShop, gotItem, gotVariant string
 		env.onAdd = func(w http.ResponseWriter, r *http.Request) {
-			req = featParams(decodeReq(t, r), "basketWrapperInfo")["actions"].([]any)[0].(map[string]any)["request"].(map[string]any)
-			writeBFF(w, 0, "SUCCESS", basketAddOKBody)
+			_ = r.ParseForm()
+			gotShop, gotItem, gotVariant = r.Form.Get("shopid"), r.Form.Get("itemid"), r.Form.Get("variant_id")
+			w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+			_, _ = w.Write([]byte(directCartAddOKBody))
 		}
 		if _, err := env.store.Cart().Add(ctx, "400231:10000209@20478", 1, &shop.CartAddOptions{OfferID: "555555:666666@offer-sku"}); err != nil {
 			t.Fatalf("Add(OfferID) error: %v", err)
 		}
-		if req["shopId"] != float64(555555) || req["itemId"] != float64(666666) || req["variantId"] != "offer-sku" {
-			t.Fatalf("OfferID wire req = %+v", req)
+		if gotShop != "555555" || gotItem != "666666" || gotVariant != "offer-sku" {
+			t.Fatalf("OfferID wire form = (%q, %q, %q)", gotShop, gotItem, gotVariant)
 		}
 
 		_, err = env.store.Cart().Add(ctx, "400231:10000209@20478", 0, nil)
@@ -273,7 +356,8 @@ func TestCartAdd(t *testing.T) {
 			{"9999", "システムエラー", shop.ErrStoreError},
 		} {
 			env.onAdd = func(w http.ResponseWriter, _ *http.Request) {
-				writeBFF(w, 0, "SUCCESS", fmt.Sprintf(`{"basketWrapperInfo":{"data":{"actionResults":[{"service":"addItem","response":{"resultCode":%q,"resultMessage":%q}}]}}}`, tc.code, tc.msg))
+				w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+				_, _ = fmt.Fprintf(w, `{"resultCode":%q,"resultMessage":%q}`, tc.code, tc.msg)
 			}
 			_, err := env.store.Cart().Add(ctx, "400231:10000209@20478", 1, nil)
 			assertShopErrorCode(t, err, tc.want)

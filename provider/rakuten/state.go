@@ -25,6 +25,7 @@ const (
 type checkoutState struct {
 	CheckoutID      string              `json:"checkoutId"`
 	AccountID       string              `json:"accountId,omitempty"`
+	SessionID       string              `json:"sessionId,omitempty"`
 	CartHash        string              `json:"cartHash"`
 	ShopIDs         []string            `json:"shopIds,omitempty"`
 	PrimaryShopID   string              `json:"primaryShopId,omitempty"`

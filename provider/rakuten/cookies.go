@@ -72,7 +72,7 @@ func (cs *cartSession) reconcileAuthCookies(auth *authState) []cookieKey {
 		if !hasFresherCovering {
 			baseKey := cookieKey{name: e.name, domain: canonicalDomain, path: "/"}
 			cs.cookies[baseKey] = sessionCookie{
-				cookie: storedCookie{Name: e.name, Value: e.val, Domain: "." + canonicalDomain, Path: "/"},
+				cookie: storedCookie{Name: e.name, Value: e.val, Domain: "." + canonicalDomain, Path: "/", Expires: e.expiry, Secure: true},
 			}
 			baseReplaced = append(baseReplaced, baseKey)
 		}

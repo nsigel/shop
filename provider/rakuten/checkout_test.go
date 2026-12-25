@@ -891,4 +891,74 @@ func TestPlaceOrderAndSecurityGuards(t *testing.T) {
 			t.Fatalf("read-only 3DS details = %+v", se.Details)
 		}
 	})
+
+	t.Run("Step 1 fee subtotal, feature message filtering, and ordererContactInfo profile persistence", func(t *testing.T) {
+		env := newMockCheckoutEnv(t, func(e *mockCheckoutEnv) {
+			st := fixtureStep1()
+			st["shopItemSubtotals"] = obj{
+				"SUM": obj{
+					"itemTotalPrice": 111,
+					"fee":            590,
+					"paymentAmount":  701,
+					"pointValue":     1,
+				},
+			}
+			st["checkoutMessages"] = obj{
+				"featureMessages": obj{
+					"shopDeliveryDate": obj{
+						"cardShopMessages": obj{
+							"400231": []obj{{
+								"ellipsis": false,
+								"level":    "info",
+								"messages": []string{
+									`Delivery available from 2026/12/27<Rat rat-data-value="warn_date_pay" />`,
+									"Shop Notice<br/><t bold='true'>Important</t> " + strings.Repeat("x", 300),
+								},
+							}},
+						},
+					},
+				},
+			}
+			st["ordererContactInfo"] = obj{
+				"emailAddress": "orderer@example.jp",
+				"billingAddress": obj{
+					"lastName":  "Tanaka",
+					"firstName": "Taro",
+				},
+			}
+			e.pages["/order-confirmation"] = mockPage{state: st, csrf: "csrf-step1-1"}
+		})
+		// Clear stored profile to verify ordererContactInfo enriches auth state.
+		auth, _ := env.store.loadAuth()
+		auth.AccountName, auth.Email = "", ""
+		_ = env.store.saveAuth(auth)
+
+		cr := env.checkout(nil)
+		if cr.Subtotal != jpyMoney(111) || cr.Shipping != jpyMoney(590) || cr.Total != jpyMoney(701) {
+			t.Fatalf("money = sub:%+v ship:%+v total:%+v", cr.Subtotal, cr.Shipping, cr.Total)
+		}
+		if !slices.Contains(cr.Warnings, "Delivery available from 2026/12/27") || slices.Contains(cr.Warnings, "info") {
+			t.Fatalf("Warnings = %#v, want sanitized delivery message without 'info' or <Rat/> tags", cr.Warnings)
+		}
+		for _, w := range cr.Warnings {
+			if strings.Contains(w, "<Rat") || strings.Contains(w, "<br") || len([]rune(w)) > maxWarningRunes {
+				t.Fatalf("unsanitized or overlong warning: %q", w)
+			}
+		}
+		updatedAuth, _ := env.store.loadAuth()
+		if updatedAuth.AccountName != "Tanaka Taro" || updatedAuth.Email != "orderer@example.jp" {
+			t.Fatalf("persisted profile = (%q, %q), want (Tanaka Taro, orderer@example.jp)", updatedAuth.AccountName, updatedAuth.Email)
+		}
+
+		// SessionID ownership binding: changing SessionID even when AccountID is empty blocks PlaceOrder.
+		auth, _ = env.store.loadAuth()
+		auth.IDTokenSub = ""
+		auth.SessionID = "sess-login-1"
+		_ = env.store.saveAuth(auth)
+		crWeb := env.checkout(nil)
+		auth.SessionID = "sess-login-2"
+		_ = env.store.saveAuth(auth)
+		_, err := env.store.PlaceOrder(ctx, crWeb.CheckoutID)
+		assertErrCode(t, err, shop.ErrAuthExpired)
+	})
 }
