@@ -2,6 +2,7 @@ package rakuten
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -84,7 +85,7 @@ func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *sh
 		return nil, shop.Errorf(shop.ErrInvalidInput, "quantity must be >= 1, got %d", quantity)
 	}
 
-	targetID := id
+	targetID := strings.TrimSpace(id)
 	if options != nil && strings.TrimSpace(options.OfferID) != "" {
 		targetID = strings.TrimSpace(options.OfferID)
 	}
@@ -171,6 +172,13 @@ func (c *cartImpl) resolveDefaultVariantID(ctx context.Context, ref itemRef) (st
 		return "", nil
 	}
 
+	// Prefer immediately in-stock variants over backorder-only variants.
+	for i := range item.Variants {
+		v := &item.Variants[i]
+		if variantInStock(item.InventoryType, v) {
+			return strings.TrimSpace(v.SkuID), nil
+		}
+	}
 	for i := range item.Variants {
 		v := &item.Variants[i]
 		if variantIsAvailable(item, v) {
@@ -228,7 +236,7 @@ func mapBasketAddError(code, message string) *shop.Error {
 		return shop.Errorf(shop.ErrOutOfStock, "rakuten add to cart out of stock (code %s): %s", code, detail)
 	case containsAny(lower, "not found", "存在しません", "見つかりません"):
 		return shop.Errorf(shop.ErrNotFound, "rakuten add to cart item not found (code %s): %s", code, detail)
-	case containsAny(lower, "unauthorized", "login", "ログイン"):
+	case containsAny(lower, "unauthorized", "login", "ログイン", "認証", "セッション"):
 		return shop.Errorf(shop.ErrAuthExpired, "rakuten add to cart auth error (code %s): %s", code, detail)
 	default:
 		return shop.Errorf(shop.ErrStoreError, "rakuten add to cart failed (code %s): %s", code, detail)
@@ -271,20 +279,21 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 	ref, parseErr := parseItemID(id)
 
 	matched := make([]activeCartLine, 0, len(lines))
+	matchedIDs := make(map[string]struct{})
 	for _, line := range lines {
+		isMatch := false
 		if line.orderLineID == id {
-			matched = append(matched, line)
-			continue
-		}
-		if parseErr != nil {
-			continue
-		}
-		if ref.VariantID != "" {
-			if line.shopID == ref.ShopID && line.itemID == ref.ItemID && line.variantID == ref.VariantID {
-				matched = append(matched, line)
+			isMatch = true
+		} else if parseErr == nil {
+			if ref.VariantID != "" {
+				isMatch = line.shopID == ref.ShopID && line.itemID == ref.ItemID && line.variantID == ref.VariantID
+			} else {
+				isMatch = line.shopID == ref.ShopID && line.itemID == ref.ItemID
 			}
-		} else if line.shopID == ref.ShopID && line.itemID == ref.ItemID {
+		}
+		if isMatch {
 			matched = append(matched, line)
+			matchedIDs[line.orderLineID] = struct{}{}
 		}
 	}
 
@@ -292,19 +301,29 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 		return nil, shop.Errorf(shop.ErrNotFound, "item %q not in cart", id)
 	}
 
+	allActiveShops := activeShopIDs(lines)
+	expectedRemainingShops := make(map[string]struct{})
+	for _, line := range lines {
+		if _, removed := matchedIDs[line.orderLineID]; !removed && line.shopIDStr != "" {
+			expectedRemainingShops[line.shopIDStr] = struct{}{}
+		}
+	}
+
 	var lastResp cartStatePayload
+	removedCount := 0
 	for _, line := range matched {
 		lastResp = cartStatePayload{}
 		path := fmt.Sprintf("/cart/shops/%s/items/%s", url.PathEscape(line.shopIDStr), url.PathEscape(line.orderLineID))
 		reqBody := deleteCartItemRequest{
-			AggregatedShops: []string{line.shopIDStr},
+			AggregatedShops: allActiveShops,
 		}
 		if err := cs.doUIAPI(ctx, http.MethodDelete, path, reqBody, true, &lastResp); err != nil {
-			return nil, err
+			return nil, annotatePartialDeleteError(err, removedCount, len(matched), line.orderLineID)
 		}
+		removedCount++
 	}
 
-	if len(matched) == 1 && lastResp.hasCartState() {
+	if len(matched) == 1 && isCompleteDeleteResponse(&lastResp, allActiveShops, expectedRemainingShops) {
 		return mapCartState(&lastResp), nil
 	}
 
@@ -312,7 +331,7 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 	if err != nil {
 		return nil, err
 	}
-	if refreshed.CheckoutUser != nil && !refreshed.CheckoutUser.IsLoggedIn {
+	if refreshed == nil || refreshed.CheckoutUser == nil || !refreshed.CheckoutUser.IsLoggedIn {
 		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; run 'shop login --store %s' again", c.store.handle)
 	}
 
@@ -334,16 +353,24 @@ func (c *cartImpl) Clear(ctx context.Context) (*shop.CartContents, error) {
 		}, nil
 	}
 
+	allActiveShops := activeShopIDs(lines)
+
 	var lastResp cartStatePayload
+	removedCount := 0
 	for _, line := range lines {
 		lastResp = cartStatePayload{}
 		path := fmt.Sprintf("/cart/shops/%s/items/%s", url.PathEscape(line.shopIDStr), url.PathEscape(line.orderLineID))
 		reqBody := deleteCartItemRequest{
-			AggregatedShops: []string{line.shopIDStr},
+			AggregatedShops: allActiveShops,
 		}
 		if err := cs.doUIAPI(ctx, http.MethodDelete, path, reqBody, true, &lastResp); err != nil {
-			return nil, err
+			if shop.IsNotFound(err) {
+				lastResp = cartStatePayload{}
+				continue
+			}
+			return nil, annotatePartialDeleteError(err, removedCount, len(lines), line.orderLineID)
 		}
+		removedCount++
 	}
 
 	if lastResp.hasCartState() && len(orderedActiveLines(&lastResp)) == 0 {
@@ -354,11 +381,77 @@ func (c *cartImpl) Clear(ctx context.Context) (*shop.CartContents, error) {
 	if err != nil {
 		return nil, err
 	}
-	if refreshed.CheckoutUser != nil && !refreshed.CheckoutUser.IsLoggedIn {
+	if refreshed == nil || refreshed.CheckoutUser == nil || !refreshed.CheckoutUser.IsLoggedIn {
 		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; run 'shop login --store %s' again", c.store.handle)
 	}
 
 	return mapCartState(refreshed), nil
+}
+
+func annotatePartialDeleteError(err error, removedCount, totalMatched int, failedOrderLineID string) error {
+	if err == nil || removedCount <= 0 {
+		return err
+	}
+	var se *shop.Error
+	if errors.As(err, &se) {
+		return se.WithDetails(map[string]any{
+			"removedCount":      removedCount,
+			"totalMatched":      totalMatched,
+			"failedOrderLineId": failedOrderLineID,
+		})
+	}
+
+	return err
+}
+
+func activeShopIDs(lines []activeCartLine) []string {
+	seen := make(map[string]struct{})
+	shops := make([]string, 0)
+	for _, line := range lines {
+		if line.shopIDStr == "" {
+			continue
+		}
+		if _, ok := seen[line.shopIDStr]; ok {
+			continue
+		}
+		seen[line.shopIDStr] = struct{}{}
+		shops = append(shops, line.shopIDStr)
+	}
+
+	return shops
+}
+
+func isCompleteDeleteResponse(resp *cartStatePayload, initialActiveShops []string, expectedRemainingShops map[string]struct{}) bool {
+	if !resp.hasCartState() {
+		return false
+	}
+
+	respShops := activeShopIDs(orderedActiveLines(resp))
+	respShopSet := make(map[string]struct{}, len(respShops))
+	for _, sid := range respShops {
+		respShopSet[sid] = struct{}{}
+	}
+
+	for sid := range expectedRemainingShops {
+		if _, ok := respShopSet[sid]; !ok {
+			return false
+		}
+	}
+
+	if len(initialActiveShops) <= 1 {
+		return true
+	}
+
+	for _, sid := range respShops {
+		if _, hasMeta := resp.Shops[sid]; !hasMeta {
+			return false
+		}
+		if _, hasSub := resp.ShopItemSubtotals[sid]; !hasSub {
+			return false
+		}
+	}
+
+	return true
 }
 
 type activeCartLine struct {
@@ -393,17 +486,20 @@ func orderedActiveLines(state *cartStatePayload) []activeCartLine {
 				continue
 			}
 
+			resolvedOrderLineID := strings.TrimSpace(orderLineID)
+			if resolvedOrderLineID == "" {
+				resolvedOrderLineID = strings.TrimSpace(item.OrderLineID)
+			}
+			if resolvedOrderLineID == "" {
+				continue
+			}
+
 			shopID, _ := parsePositiveInt64(shopIDStr)
 			if shopID <= 0 {
 				shopID = int64(item.ShopID)
 			}
 			if shopID <= 0 {
 				shopID = int64(shopData.ShopID)
-			}
-
-			resolvedOrderLineID := orderLineID
-			if resolvedOrderLineID == "" {
-				resolvedOrderLineID = strings.TrimSpace(item.OrderLineID)
 			}
 
 			variantID := extractVariantIDFromURL(item.ItemURL)
@@ -487,11 +583,29 @@ func orderedLineIDs(si cartShopItems) []string {
 func mapCartState(state *cartStatePayload) *shop.CartContents {
 	lines := orderedActiveLines(state)
 	entries := make([]shop.CartEntry, 0, len(lines))
-	activeShops := make(map[string]struct{})
-	var computedSubtotal int64
+	activeShops := activeShopIDs(lines)
+	shopComputedSubtotal := make(map[string]int64, len(activeShops))
+	shopActiveQty := make(map[string]int, len(activeShops))
+	var (
+		computedSubtotal int64
+		activeQty        int
+	)
+
+	shopHasBuyLater := make(map[string]bool)
+	hasAnyBuyLater := false
+	if state != nil {
+		for sid, si := range state.ShopItems {
+			for _, item := range si.Items {
+				if item.IsBuyLater {
+					hasAnyBuyLater = true
+					shopHasBuyLater[sid] = true
+					break
+				}
+			}
+		}
+	}
 
 	for _, line := range lines {
-		activeShops[line.shopIDStr] = struct{}{}
 		item := line.item
 
 		prodID := line.orderLineID
@@ -561,8 +675,14 @@ func mapCartState(state *cartStatePayload) *shop.CartContents {
 		}
 
 		qty := int(item.Quantity)
+		if qty > 0 {
+			activeQty += qty
+			shopActiveQty[line.shopIDStr] += qty
+		}
 		if item.Price > 0 && qty > 0 {
-			computedSubtotal += int64(item.Price) * int64(qty)
+			lineTotal := int64(item.Price) * int64(qty)
+			computedSubtotal += lineTotal
+			shopComputedSubtotal[line.shopIDStr] += lineTotal
 		}
 
 		entries = append(entries, shop.CartEntry{
@@ -584,18 +704,18 @@ func mapCartState(state *cartStatePayload) *shop.CartContents {
 	var subtotal int64
 	if len(entries) > 0 {
 		if state != nil && len(state.ShopItemSubtotals) > 0 {
-			if sumSub, ok := state.ShopItemSubtotals["SUM"]; ok && sumSub.ItemTotalPrice > 0 {
+			if sumSub, ok := state.ShopItemSubtotals["SUM"]; ok && canTrustSubtotal(sumSub, activeQty, computedSubtotal, hasAnyBuyLater) {
 				subtotal = int64(sumSub.ItemTotalPrice)
 			} else {
 				var shopSubSum int64
-				for sid := range activeShops {
-					if sub, ok := state.ShopItemSubtotals[sid]; ok && sub.ItemTotalPrice > 0 {
+				for _, sid := range activeShops {
+					if sub, ok := state.ShopItemSubtotals[sid]; ok && canTrustSubtotal(sub, shopActiveQty[sid], shopComputedSubtotal[sid], shopHasBuyLater[sid]) {
 						shopSubSum += int64(sub.ItemTotalPrice)
+					} else {
+						shopSubSum += shopComputedSubtotal[sid]
 					}
 				}
-				if shopSubSum > 0 {
-					subtotal = shopSubSum
-				}
+				subtotal = shopSubSum
 			}
 		}
 		if subtotal == 0 {
@@ -607,6 +727,26 @@ func mapCartState(state *cartStatePayload) *shop.CartContents {
 		Items:    entries,
 		Subtotal: jpyMoney(subtotal),
 	}
+}
+
+func canTrustSubtotal(sub cartShopItemSubtotal, expectedQty int, computed int64, hasBuyLater bool) bool {
+	if sub.ItemTotalPrice <= 0 {
+		return false
+	}
+	if sub.ItemTotalCount != 0 && int(sub.ItemTotalCount) != expectedQty {
+		return false
+	}
+	if hasBuyLater {
+		// When buy-later items exist, only trust server totals if the server's
+		// itemTotalCount matches active quantity (proving buy-later items were
+		// excluded) or the total matches the computed active-entry subtotal.
+		if int(sub.ItemTotalCount) == expectedQty && expectedQty > 0 {
+			return true
+		}
+		return int64(sub.ItemTotalPrice) == computed
+	}
+
+	return true
 }
 
 func extractVariantIDFromURL(rawURL string) string {

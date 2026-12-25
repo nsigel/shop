@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -849,20 +850,22 @@ func TestCartView(t *testing.T) {
 		}
 
 		// Verify Max-Age=0 removes a previously absorbed cookie.
-		cs, err := s.newCartSession("rz-1", "ra-1", "rb-1")
+		cs, err := s.newCartSession("rz-1", "ra-1", "rb-1", true)
 		if err != nil {
 			t.Fatalf("newCartSession: %v", err)
 		}
-		cs.absorbSetCookies([]string{`cart-key="keep=1"; Path=/`, `temp=abc; Path=/`})
-		if cs.cookies["temp"] != "abc" || cs.cookies["cart-key"] != `"keep=1"` {
-			t.Fatalf("unexpected cookies after set: %+v", cs.cookies)
+		cs.absorbSetCookies(nil, []string{`cart-key="keep=1"; Path=/`, `temp=abc; Path=/`})
+		hdr := cs.cookieHeaderForURL(nil)
+		if !strings.Contains(hdr, "temp=abc") || !strings.Contains(hdr, `cart-key="keep=1"`) {
+			t.Fatalf("unexpected cookies after set: %q", hdr)
 		}
-		cs.absorbSetCookies([]string{`temp=deleted; Max-Age=0; Path=/`})
-		if _, exists := cs.cookies["temp"]; exists {
-			t.Fatalf("temp cookie should have been deleted on Max-Age=0: %+v", cs.cookies)
+		cs.absorbSetCookies(nil, []string{`temp=deleted; Max-Age=0; Path=/`})
+		hdr = cs.cookieHeaderForURL(nil)
+		if strings.Contains(hdr, "temp=") {
+			t.Fatalf("temp cookie should have been deleted on Max-Age=0: %q", hdr)
 		}
-		if cs.cookies["cart-key"] != `"keep=1"` {
-			t.Fatalf("cart-key lost quoted value: %q", cs.cookies["cart-key"])
+		if !strings.Contains(hdr, `cart-key="keep=1"`) {
+			t.Fatalf("cart-key lost quoted value: %q", hdr)
 		}
 	})
 }
@@ -1288,6 +1291,848 @@ func TestCartClear(t *testing.T) {
 		}
 		if cart.Items == nil || len(cart.Items) != 0 || cart.Subtotal != jpyMoney(0) {
 			t.Fatalf("cart = %+v, want non-nil empty Items and 0 JPY", cart)
+		}
+	})
+}
+
+func TestServerIssuedClientTabIDPropagation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("propagates uiControl.clientTabId to x-client-tab-id and updates from UI-API top-level clientTabId", func(t *testing.T) {
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"uiControl": map[string]any{
+					"clientTabId": "T-11111111-2222-4333-8444-555555555555",
+					"actionLog":   map[string]any{"tabId": "T-fallback-ignored"},
+				},
+				"checkoutUser":     map[string]any{"isLoggedIn": true},
+				"shopDisplayOrder": map[string]any{"cart": []string{"400231"}},
+				"shops": map[string]any{
+					"400231": map[string]any{"shopId": 400231, "shopName": "Test Shop"},
+				},
+				"shopItems": map[string]any{
+					"400231": map[string]any{
+						"itemDisplayOrder": []string{"OL-1", "OL-2"},
+						"items": map[string]any{
+							"OL-1": map[string]any{"orderLineId": "OL-1", "itemId": 10000209, "itemName": "Item 1", "price": 1000, "quantity": 1},
+							"OL-2": map[string]any{"orderLineId": "OL-2", "itemId": 10000209, "itemName": "Item 2", "price": 1200, "quantity": 1},
+						},
+					},
+				},
+			}, "csrf-0")))
+		}))
+		defer cartSrv.Close()
+
+		var seenTabIDs []string
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenTabIDs = append(seenTabIDs, r.Header.Get("x-client-tab-id"))
+			w.Header().Set("Content-Type", "application/json")
+			if len(seenTabIDs) == 1 {
+				// Return rotated top-level clientTabId in UI-API response.
+				_, _ = w.Write([]byte(`{"clientTabId":"T-99999999-aaaa-4bbb-8ccc-dddddddddddd"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"shopDisplayOrder":{"cart":[]},"shops":{},"shopItems":{}}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		if _, err := s.Cart().Clear(ctx); err != nil {
+			t.Fatalf("Cart.Clear() error: %v", err)
+		}
+		if len(seenTabIDs) != 2 {
+			t.Fatalf("seenTabIDs = %v, want 2 calls", seenTabIDs)
+		}
+		if seenTabIDs[0] != "T-11111111-2222-4333-8444-555555555555" {
+			t.Fatalf("first x-client-tab-id = %q, want server uiControl.clientTabId", seenTabIDs[0])
+		}
+		if seenTabIDs[1] != "T-99999999-aaaa-4bbb-8ccc-dddddddddddd" {
+			t.Fatalf("second x-client-tab-id = %q, want rotated UI-API clientTabId", seenTabIDs[1])
+		}
+	})
+
+	t.Run("falls back to uiControl.actionLog.tabId when uiControl.clientTabId is absent", func(t *testing.T) {
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"uiControl": map[string]any{
+					"actionLog": map[string]any{"tabId": "T-actionlog-tab-id"},
+				},
+				"checkoutUser":     map[string]any{"isLoggedIn": true},
+				"shopDisplayOrder": map[string]any{"cart": []string{"400231"}},
+				"shops": map[string]any{
+					"400231": map[string]any{"shopId": 400231, "shopName": "Test Shop"},
+				},
+				"shopItems": map[string]any{
+					"400231": map[string]any{
+						"itemDisplayOrder": []string{"OL-1"},
+						"items": map[string]any{
+							"OL-1": map[string]any{"orderLineId": "OL-1", "itemId": 10000209, "itemName": "Item 1", "price": 1000, "quantity": 1},
+						},
+					},
+				},
+			}, "csrf-0")))
+		}))
+		defer cartSrv.Close()
+
+		var gotTabID string
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotTabID = r.Header.Get("x-client-tab-id")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"shopDisplayOrder":{"cart":[]},"shops":{},"shopItems":{}}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		if _, err := s.Cart().Remove(ctx, "OL-1"); err != nil {
+			t.Fatalf("Cart.Remove() error: %v", err)
+		}
+		if gotTabID != "T-actionlog-tab-id" {
+			t.Fatalf("x-client-tab-id = %q, want T-actionlog-tab-id", gotTabID)
+		}
+	})
+}
+
+func TestMultiShopRemoveAggregatedShopsAndCompleteness(t *testing.T) {
+	ctx := context.Background()
+
+	multiShopState := func() map[string]any {
+		return map[string]any{
+			"uiControl":        map[string]any{"clientTabId": "T-multi-shop"},
+			"checkoutUser":     map[string]any{"isLoggedIn": true},
+			"shopDisplayOrder": map[string]any{"cart": []string{"200", "100"}},
+			"shops": map[string]any{
+				"200": map[string]any{"shopId": 200, "shopName": "Shop 200"},
+				"100": map[string]any{"shopId": 100, "shopName": "Shop 100"},
+			},
+			"shopItems": map[string]any{
+				"200": map[string]any{
+					"itemDisplayOrder": []string{"OL-200"},
+					"items": map[string]any{
+						"OL-200": map[string]any{"orderLineId": "OL-200", "itemId": 20, "itemName": "Two", "price": 2000, "quantity": 1},
+					},
+				},
+				"100": map[string]any{
+					"itemDisplayOrder": []string{"OL-100"},
+					"items": map[string]any{
+						"OL-100": map[string]any{"orderLineId": "OL-100", "itemId": 10, "itemName": "One", "price": 1000, "quantity": 1},
+					},
+				},
+			},
+			"shopItemSubtotals": map[string]any{
+				"200": map[string]any{"itemTotalPrice": 2000, "itemTotalCount": 1},
+				"100": map[string]any{"itemTotalPrice": 1000, "itemTotalCount": 1},
+				"SUM": map[string]any{"itemTotalPrice": 3000, "itemTotalCount": 2},
+			},
+		}
+	}
+
+	t.Run("sends all active shops in deterministic order and refreshes when DELETE response is incomplete", func(t *testing.T) {
+		var (
+			cartGets        int
+			aggregatedShops []string
+		)
+
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cartGets++
+			if cartGets == 1 {
+				_, _ = w.Write([]byte(renderCartHTML(t, multiShopState(), "csrf-0")))
+				return
+			}
+			// Post-delete refresh returns full remaining shop 100.
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser":     map[string]any{"isLoggedIn": true},
+				"shopDisplayOrder": map[string]any{"cart": []string{"100"}},
+				"shops":            map[string]any{"100": map[string]any{"shopId": 100, "shopName": "Shop 100"}},
+				"shopItems": map[string]any{
+					"100": map[string]any{
+						"itemDisplayOrder": []string{"OL-100"},
+						"items": map[string]any{
+							"OL-100": map[string]any{"orderLineId": "OL-100", "itemId": 10, "itemName": "One", "price": 1000, "quantity": 1},
+						},
+					},
+				},
+				"shopItemSubtotals": map[string]any{
+					"100": map[string]any{"itemTotalPrice": 1000, "itemTotalCount": 1},
+				},
+			}, "csrf-1")))
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req deleteCartItemRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			aggregatedShops = req.AggregatedShops
+
+			// Incomplete multi-shop DELETE response: returns shop 100 items without Shops metadata or subtotal.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"shopDisplayOrder": {"cart": ["100"]},
+				"shopItems": {"100": {"itemDisplayOrder": ["OL-100"], "items": {"OL-100": {"orderLineId": "OL-100", "itemId": 10, "itemName": "One", "price": 1000, "quantity": 1}}}}
+			}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cart, err := s.Cart().Remove(ctx, "OL-200")
+		if err != nil {
+			t.Fatalf("Cart.Remove() error: %v", err)
+		}
+		if len(aggregatedShops) != 2 || aggregatedShops[0] != "200" || aggregatedShops[1] != "100" {
+			t.Fatalf("aggregatedShops = %v, want [200 100]", aggregatedShops)
+		}
+		if cartGets != 2 {
+			t.Fatalf("cartGets = %d, want 2 (incomplete multi-shop DELETE must refresh)", cartGets)
+		}
+		if len(cart.Items) != 1 || cart.Items[0].Product.Seller == nil || cart.Items[0].Product.Seller.Name != "Shop 100" || cart.Subtotal != jpyMoney(1000) {
+			t.Fatalf("unexpected cart after refresh: %+v", cart)
+		}
+	})
+
+	t.Run("skips refresh when multi-shop DELETE response contains complete remaining shops, metadata, and subtotals", func(t *testing.T) {
+		cartGets := 0
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cartGets++
+			_, _ = w.Write([]byte(renderCartHTML(t, multiShopState(), "csrf-0")))
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"shopDisplayOrder": {"cart": ["100"]},
+				"shops": {"100": {"shopId": 100, "shopName": "Shop 100"}},
+				"shopItems": {"100": {"itemDisplayOrder": ["OL-100"], "items": {"OL-100": {"orderLineId": "OL-100", "itemId": 10, "itemName": "One", "price": 1000, "quantity": 1}}}},
+				"shopItemSubtotals": {"100": {"itemTotalPrice": 1000, "itemTotalCount": 1}, "SUM": {"itemTotalPrice": 1000, "itemTotalCount": 1}}
+			}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cart, err := s.Cart().Remove(ctx, "OL-200")
+		if err != nil {
+			t.Fatalf("Cart.Remove() error: %v", err)
+		}
+		if cartGets != 1 {
+			t.Fatalf("cartGets = %d, want 1 (complete DELETE response skips refresh)", cartGets)
+		}
+		if len(cart.Items) != 1 || cart.Subtotal != jpyMoney(1000) {
+			t.Fatalf("unexpected cart: %+v", cart)
+		}
+	})
+}
+
+func TestMapCartStateSubtotalAccuracyAndBuyLater(t *testing.T) {
+	t.Run("rejects SUM when itemTotalCount mismatches activeQty and computes from active shops", func(t *testing.T) {
+		state := &cartStatePayload{
+			ShopDisplayOrder: &cartShopDisplayOrder{Cart: []flexString{"100", "200"}},
+			ShopItems: map[string]cartShopItems{
+				"100": {
+					ItemDisplayOrder: []string{"OL-1", "OL-LATER"},
+					Items: map[string]cartLineItem{
+						"OL-1":     {OrderLineID: "OL-1", ItemID: 1, ItemName: "Active 1", Price: 1500, Quantity: 2},
+						"OL-LATER": {OrderLineID: "OL-LATER", ItemID: 2, ItemName: "Later", Price: 9000, Quantity: 1, IsBuyLater: true},
+					},
+				},
+				"200": {
+					ItemDisplayOrder: []string{"OL-2"},
+					Items: map[string]cartLineItem{
+						"OL-2": {OrderLineID: "OL-2", ItemID: 3, ItemName: "Active 2", Price: 800, Quantity: 1},
+					},
+				},
+			},
+			ShopItemSubtotals: map[string]cartShopItemSubtotal{
+				// SUM mistakenly includes isBuyLater (count 4 vs activeQty 3).
+				"SUM": {ItemTotalPrice: 12800, ItemTotalCount: 4},
+				// Shop 100 subtotal also skewed by isBuyLater; Shop 200 is missing from map!
+				"100": {ItemTotalPrice: 12000, ItemTotalCount: 3},
+			},
+		}
+
+		cart := mapCartState(state)
+		// Shop 100 falls back to computed 3000; Shop 200 missing -> falls back to computed 800 => 3800.
+		if cart.Subtotal != jpyMoney(3800) {
+			t.Fatalf("Subtotal = %+v, want 3800 JPY", cart.Subtotal)
+		}
+	})
+
+	t.Run("rejects SUM without itemTotalCount when isBuyLater skews total", func(t *testing.T) {
+		state := &cartStatePayload{
+			ShopDisplayOrder: &cartShopDisplayOrder{Cart: []flexString{"100"}},
+			ShopItems: map[string]cartShopItems{
+				"100": {
+					ItemDisplayOrder: []string{"OL-1", "OL-LATER"},
+					Items: map[string]cartLineItem{
+						"OL-1":     {OrderLineID: "OL-1", ItemID: 1, ItemName: "Active", Price: 2000, Quantity: 1},
+						"OL-LATER": {OrderLineID: "OL-LATER", ItemID: 2, ItemName: "Later", Price: 5000, Quantity: 1, IsBuyLater: true},
+					},
+				},
+			},
+			ShopItemSubtotals: map[string]cartShopItemSubtotal{
+				"SUM": {ItemTotalPrice: 7000}, // itemTotalCount omitted (0) and skewed by buy-later
+				"100": {ItemTotalPrice: 7000},
+			},
+		}
+
+		cart := mapCartState(state)
+		if cart.Subtotal != jpyMoney(2000) {
+			t.Fatalf("Subtotal = %+v, want 2000 JPY", cart.Subtotal)
+		}
+	})
+
+	t.Run("per-shop fallback accounts for missing shop using computed subtotal", func(t *testing.T) {
+		state := &cartStatePayload{
+			ShopDisplayOrder: &cartShopDisplayOrder{Cart: []flexString{"100", "200"}},
+			ShopItems: map[string]cartShopItems{
+				"100": {
+					ItemDisplayOrder: []string{"OL-1"},
+					Items:            map[string]cartLineItem{"OL-1": {OrderLineID: "OL-1", ItemID: 1, ItemName: "A", Price: 1200, Quantity: 2}},
+				},
+				"200": {
+					ItemDisplayOrder: []string{"OL-2"},
+					Items:            map[string]cartLineItem{"OL-2": {OrderLineID: "OL-2", ItemID: 2, ItemName: "B", Price: 750, Quantity: 1}},
+				},
+			},
+			ShopItemSubtotals: map[string]cartShopItemSubtotal{
+				"100": {ItemTotalPrice: 2400, ItemTotalCount: 2},
+				// "200" intentionally missing and no "SUM"
+			},
+		}
+
+		cart := mapCartState(state)
+		if cart.Subtotal != jpyMoney(3150) {
+			t.Fatalf("Subtotal = %+v, want 3150 JPY", cart.Subtotal)
+		}
+	})
+
+	t.Run("skips empty orderLineID keys", func(t *testing.T) {
+		state := &cartStatePayload{
+			ShopDisplayOrder: &cartShopDisplayOrder{Cart: []flexString{"100"}},
+			ShopItems: map[string]cartShopItems{
+				"100": {
+					Items: map[string]cartLineItem{
+						"":     {ItemID: 1, ItemName: "Broken Empty Key", Price: 999, Quantity: 1},
+						"OL-1": {OrderLineID: "OL-1", ItemID: 2, ItemName: "Valid", Price: 500, Quantity: 1},
+					},
+				},
+			},
+		}
+
+		lines := orderedActiveLines(state)
+		if len(lines) != 1 || lines[0].orderLineID != "OL-1" {
+			t.Fatalf("orderedActiveLines = %+v, want only OL-1", lines)
+		}
+	})
+}
+
+func TestCookieParsingValidationAndScoping(t *testing.T) {
+	s := seedAuthedStore(t, nil, nil)
+	cs, err := s.newCartSession("rz-1", "ra-1", "rb-1", false)
+	if err != nil {
+		t.Fatalf("newCartSession: %v", err)
+	}
+
+	cartURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
+	otherPathURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/other/")
+
+	// Single-digit Expires deletion + scoped Path/Domain safety + validation + exportCookies.
+	cs.absorbSetCookies(cartURL, []string{
+		`cart-key="quoted=1"; Domain=.step.rakuten.co.jp; Path=/; Secure; HttpOnly`,
+		`legacy=val1; Domain=.rakuten.co.jp; Path=/`,
+		`bad name=val; Path=/`,
+		"badctl=abc\r\nX-Injected: 1; Path=/",
+		`foreign=steal; Domain=evil.example.com; Path=/`,
+	})
+
+	// Deleting legacy on non-matching Path or non-matching Domain must NOT clobber active cookie at Path=/ Domain=.rakuten.co.jp.
+	cs.absorbSetCookies(cartURL, []string{
+		`legacy=; Expires=Thu, 1-Jan-1970 00:00:00 GMT; Domain=.rakuten.co.jp; Path=/other`,
+		`legacy=; Max-Age=0; Domain=.step.rakuten.co.jp; Path=/`,
+	})
+	if hdr := cs.cookieHeaderForURL(cartURL); !strings.Contains(hdr, "legacy=val1") {
+		t.Fatalf("scoped deletion clobbered active cookie: %q", hdr)
+	}
+
+	// Single-digit Expires matching Path and Domain MUST delete the cookie.
+	cs.absorbSetCookies(cartURL, []string{
+		`legacy=deleted; Expires=Thu, 1-Jan-1970 00:00:00 GMT; Domain=.rakuten.co.jp; Path=/`,
+	})
+	if hdr := cs.cookieHeaderForURL(cartURL); strings.Contains(hdr, "legacy=") {
+		t.Fatalf("single-digit Expires failed to delete cookie: %q", hdr)
+	}
+
+	// Verify single-digit day with UTC/MST also parses cleanly.
+	if _, err := parseCookieExpires("Mon, 2 Jan 2006 15:04:05 UTC"); err != nil {
+		t.Fatalf("parseCookieExpires(single-digit UTC) error: %v", err)
+	}
+	if _, err := parseCookieExpires("Thu, 1-Jan-1970 00:00:00 GMT"); err != nil {
+		t.Fatalf("parseCookieExpires(single-digit hyphen GMT) error: %v", err)
+	}
+
+	// Verify path-scoped cookie does not leak to non-matching path.
+	cs.absorbSetCookies(cartURL, []string{`onlycart=secret; Path=/cart`})
+	if hdr := cs.cookieHeaderForURL(cartURL); !strings.Contains(hdr, "onlycart=secret") {
+		t.Fatalf("expected onlycart on /cart/: %q", hdr)
+	}
+	if hdr := cs.cookieHeaderForURL(otherPathURL); strings.Contains(hdr, "onlycart=") {
+		t.Fatalf("onlycart leaked to /other/: %q", hdr)
+	}
+
+	// Verify invalid/foreign cookies were rejected and exportCookies preserves structured attributes.
+	exported := cs.exportCookies()
+	foundCartKey := false
+	for _, c := range exported {
+		if c.Name == "bad name" || c.Name == "badctl" || c.Name == "foreign" || c.Name == "legacy" {
+			t.Fatalf("unexpected cookie exported: %+v", c)
+		}
+		if c.Name == "cart-key" {
+			foundCartKey = true
+			if c.Value != `"quoted=1"` || c.Domain != ".step.rakuten.co.jp" || c.Path != "/" || !c.Secure || !c.HttpOnly {
+				t.Fatalf("exported cart-key attributes wrong: %+v", c)
+			}
+		}
+	}
+	if !foundCartKey {
+		t.Fatalf("cart-key missing from exportCookies(): %+v", exported)
+	}
+}
+
+func TestPartialDeleteErrorDetailsAndClearIdempotent404(t *testing.T) {
+	ctx := context.Background()
+
+	twoItemState := func() map[string]any {
+		return map[string]any{
+			"checkoutUser":     map[string]any{"isLoggedIn": true},
+			"shopDisplayOrder": map[string]any{"cart": []string{"400231"}},
+			"shops":            map[string]any{"400231": map[string]any{"shopId": 400231, "shopName": "Test Shop"}},
+			"shopItems": map[string]any{
+				"400231": map[string]any{
+					"itemDisplayOrder": []string{"OL-1", "OL-2", "OL-3"},
+					"items": map[string]any{
+						"OL-1": map[string]any{"orderLineId": "OL-1", "itemId": 10000209, "itemName": "Item 1", "price": 1000, "quantity": 1},
+						"OL-2": map[string]any{"orderLineId": "OL-2", "itemId": 10000209, "itemName": "Item 2", "price": 1000, "quantity": 1},
+						"OL-3": map[string]any{"orderLineId": "OL-3", "itemId": 10000209, "itemName": "Item 3", "price": 1000, "quantity": 1},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("Remove attaches partial-delete details when failing partway", func(t *testing.T) {
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(renderCartHTML(t, twoItemState(), "csrf-0")))
+		}))
+		defer cartSrv.Close()
+
+		calls := 0
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			if calls == 1 {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"errorType":"SYSTEM_ERROR","errorCode":"E500","errorMessage":"boom"}}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		_, err := s.Cart().Remove(ctx, "400231:10000209")
+		se, ok := err.(*shop.Error)
+		if !ok || se.Code != shop.ErrStoreError {
+			t.Fatalf("err = %v, want ErrStoreError", err)
+		}
+		if se.Details["removedCount"] != 1 || se.Details["totalMatched"] != 3 || se.Details["failedOrderLineId"] != "OL-2" {
+			t.Fatalf("Details = %+v, want removedCount=1 totalMatched=3 failedOrderLineId=OL-2", se.Details)
+		}
+		if !strings.Contains(se.Message, "E500") {
+			t.Fatalf("error message should include ErrorCode E500: %q", se.Message)
+		}
+	})
+
+	t.Run("Clear treats 404 as already removed and continues clearing remaining items", func(t *testing.T) {
+		cartGets := 0
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cartGets++
+			if cartGets == 1 {
+				_, _ = w.Write([]byte(renderCartHTML(t, twoItemState(), "csrf-0")))
+				return
+			}
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser":     map[string]any{"isLoggedIn": true},
+				"shopDisplayOrder": map[string]any{"cart": []string{}},
+				"shops":            map[string]any{},
+				"shopItems":        map[string]any{},
+			}, "csrf-end")))
+		}))
+		defer cartSrv.Close()
+
+		var deletedPaths []string
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/OL-2") {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"errorType":"ITEM_NOT_FOUND","errorMessage":"already deleted"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cart, err := s.Cart().Clear(ctx)
+		if err != nil {
+			t.Fatalf("Cart.Clear() with 404 error: %v", err)
+		}
+		if len(deletedPaths) != 3 {
+			t.Fatalf("deletedPaths = %v, want all 3 attempted", deletedPaths)
+		}
+		if len(cart.Items) != 0 {
+			t.Fatalf("expected empty cart after Clear, got %+v", cart)
+		}
+	})
+}
+
+func TestLoginHostRedirectTriggersCookieRefreshRetry(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu           sync.Mutex
+		tokenCalls   int
+		cartRequests []string
+	)
+
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		tokenCalls++
+		reqType := r.Form.Get("requested_token_type")
+		mu.Unlock()
+
+		val := "fresh"
+		switch reqType {
+		case cookieTokenTypeRz:
+			val = "rz-fresh"
+		case cookieTokenTypeRa:
+			val = "ra-fresh"
+		case cookieTokenTypeRb:
+			val = "rb-fresh"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  val,
+			"refresh_token": "rt-new",
+			"expires_in":    3600,
+		})
+	}))
+	defer authSrv.Close()
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		mu.Lock()
+		cartRequests = append(cartRequests, cookie)
+		mu.Unlock()
+
+		if !strings.Contains(cookie, "Rz=rz-fresh") {
+			// Redirect to Rakuten auth host when session cookie is stale.
+			w.Header().Set("Location", "https://grp01.id.rakuten.co.jp/rms/nid/login?service_id=i117")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+			"checkoutUser":     map[string]any{"isLoggedIn": true},
+			"shopDisplayOrder": map[string]any{"cart": []string{}},
+			"shops":            map[string]any{},
+			"shopItems":        map[string]any{},
+		}, "tok-ok")))
+	}))
+	defer cartSrv.Close()
+
+	// Seed a stale persisted checkout cookie; retry must NOT reload it.
+	s := seedAuthedStore(t, cartSrv.Client(), []storedCookie{
+		{Name: "stale_checkout", Value: "old-session"},
+	})
+	s.endpoints.authBaseURL = authSrv.URL
+	s.endpoints.cartBaseURL = cartSrv.URL
+
+	cart, err := s.Cart().View(ctx)
+	if err != nil {
+		t.Fatalf("Cart.View() after login redirect retry error: %v", err)
+	}
+	if len(cartRequests) != 2 {
+		t.Fatalf("cartRequests = %d, want 2", len(cartRequests))
+	}
+	if tokenCalls != 3 {
+		t.Fatalf("tokenCalls = %d, want 3 (Rz/Ra/Rb refresh)", tokenCalls)
+	}
+	if !strings.Contains(cartRequests[0], "stale_checkout=old-session") {
+		t.Fatalf("first attempt should include persisted checkout cookie: %q", cartRequests[0])
+	}
+	if strings.Contains(cartRequests[1], "stale_checkout=old-session") {
+		t.Fatalf("retry attempt must NOT reload stale persisted CheckoutCookies: %q", cartRequests[1])
+	}
+	if cart.Items == nil || len(cart.Items) != 0 {
+		t.Fatalf("unexpected cart: %+v", cart)
+	}
+
+	// Verify tight redirect allowlist.
+	originHTTPS, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
+	originHTTP, _ := url.Parse("http://127.0.0.1:9999/cart/")
+
+	allowCases := []struct {
+		origin *url.URL
+		target string
+		want   bool
+	}{
+		{originHTTPS, "https://buy.step.rakuten.co.jp/rms/mall/cart/", true},
+		{originHTTPS, "https://www.rakuten.co.jp/", false},
+		{originHTTPS, "http://buy.step.rakuten.co.jp/cart/", false},
+		{originHTTP, "http://127.0.0.1:9999/cart/ready", true},
+		{originHTTP, "http://buy.step.rakuten.co.jp/cart/", false},
+	}
+	for _, tc := range allowCases {
+		u, _ := url.Parse(tc.target)
+		if got := isAllowedCartRedirect(tc.origin, u); got != tc.want {
+			t.Errorf("isAllowedCartRedirect(%s, %s) = %v, want %v", tc.origin, tc.target, got, tc.want)
+		}
+	}
+
+	loginURL, _ := url.Parse("https://login.account.rakuten.com/sso/authorize")
+	if !isRakutenAuthRedirect(loginURL, "", originHTTPS) {
+		t.Fatal("expected login.account.rakuten.com to be recognized as Rakuten auth redirect")
+	}
+}
+
+func TestScriptScopedJSExtractionAndUnescaping(t *testing.T) {
+	t.Run("ignores window.__INITIAL_STATE__ spoof in HTML body and comments/strings inside script", func(t *testing.T) {
+		realPayload := `{"checkoutUser":{"isLoggedIn":true},"uiControl":{"clientTabId":"T-real"}}`
+		htmlDoc := `<!doctype html><html><head><title>window.__INITIAL_STATE__ = {"spoof":1}</title></head><body>
+<div data-title='window.__INITIAL_STATE__ = {"spoof":2}'>Product title: window.__INITIAL_STATE__ = {"spoof":3};</div>
+<script type="application/ld+json">window.__INITIAL_STATE__ = {"spoof":4};</script>
+<script>
+// window.__INITIAL_STATE__ = {"spoof":5};
+/* window.__INITIAL_STATE__ = {"spoof":6}; */
+var note = "window.__INITIAL_STATE__ = {\"spoof\":7};";
+if (window.__INITIAL_STATE__ == undefined) {}
+window.__INITIAL_STATE__ = { not: valid json };
+window.__INITIAL_STATE__ = ` + realPayload + `;
+window.__CHECKOUT_TOKEN__ = 'tok\'\"\/\\\x41\u3042';
+</script></body></html>`
+
+		got, err := extractJSObjectLiteral(htmlDoc, initialStateVarName)
+		if err != nil {
+			t.Fatalf("extractJSObjectLiteral() error: %v", err)
+		}
+		if string(got) != realPayload {
+			t.Fatalf("got %s, want %s", string(got), realPayload)
+		}
+
+		tok, ok := extractJSStringLiteral(htmlDoc, checkoutTokenVarName)
+		if !ok {
+			t.Fatal("extractJSStringLiteral() returned ok=false")
+		}
+		wantTok := "tok'\"/\\Aあ"
+		if tok != wantTok {
+			t.Fatalf("extractJSStringLiteral() = %q, want %q", tok, wantTok)
+		}
+	})
+}
+
+func TestStage4ExtensibilityAndLowFindings(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("doUIAPI omits Content-Type when body is nil and uses lastPageURL as Referer", func(t *testing.T) {
+		var cartSrvURL string
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/cart/" {
+				w.Header().Set("Location", "/cart/step1?foo=1")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser": map[string]any{"isLoggedIn": true},
+				"uiControl":    map[string]any{"clientTabId": "T-step1"},
+			}, "csrf-step1")))
+		}))
+		defer cartSrv.Close()
+		cartSrvURL = cartSrv.URL
+
+		var gotCT, gotReferer string
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotCT = r.Header.Get("Content-Type")
+			gotReferer = r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cs, _, err := s.bootstrapCartSession(ctx)
+		if err != nil {
+			t.Fatalf("bootstrapCartSession: %v", err)
+		}
+		if err := cs.doUIAPI(ctx, http.MethodGet, "/checkout/info", nil, true, nil); err != nil {
+			t.Fatalf("doUIAPI(GET, nil body): %v", err)
+		}
+		if gotCT != "" {
+			t.Fatalf("Content-Type = %q, want empty when body is nil", gotCT)
+		}
+		if gotReferer != cartSrvURL+"/cart/step1?foo=1" {
+			t.Fatalf("Referer = %q, want %q", gotReferer, cartSrvURL+"/cart/step1?foo=1")
+		}
+	})
+
+	t.Run("mapUIAPIError narrows LIMIT matching and detects ErrorCode", func(t *testing.T) {
+		cardErr := mapUIAPIError(http.StatusUnprocessableEntity, &uiAPIError{
+			ErrorType:    "CARD_LIMIT_EXCEEDED",
+			ErrorCode:    "C-100",
+			ErrorMessage: "credit card limit reached",
+		})
+		if cardErr.Code != shop.ErrStoreError {
+			t.Fatalf("CARD_LIMIT_EXCEEDED mapped to %s, want ErrStoreError", cardErr.Code)
+		}
+		if !strings.Contains(cardErr.Message, "C-100") {
+			t.Fatalf("message missing ErrorCode: %q", cardErr.Message)
+		}
+
+		qtyErr := mapUIAPIError(http.StatusUnprocessableEntity, &uiAPIError{
+			ErrorCode:    "PURCHASE_LIMIT_EXCEEDED",
+			ErrorMessage: "too many items",
+		})
+		if qtyErr.Code != shop.ErrQuantityLimit {
+			t.Fatalf("PURCHASE_LIMIT_EXCEEDED mapped to %s, want ErrQuantityLimit", qtyErr.Code)
+		}
+	})
+
+	t.Run("resolveDefaultVariantID prefers in-stock variant over backorder variant", func(t *testing.T) {
+		guestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"itemInfo": {
+						"data": {
+							"title": "Jacket",
+							"availability": 1,
+							"inventoryType": 2,
+							"variants": [
+								{"skuId": "sku-backorder", "quantity": 0, "backOrderFlag": true},
+								{"skuId": "sku-instock", "quantity": 3, "backOrderFlag": false}
+							]
+						}
+					}
+				}
+			}`))
+		}))
+		defer guestSrv.Close()
+
+		s := seedAuthedStore(t, guestSrv.Client(), nil)
+		s.endpoints.guestBFFBaseURL = guestSrv.URL + "/mobile-bff/"
+
+		sku, err := s.cart.resolveDefaultVariantID(ctx, itemRef{ShopID: 400231, ItemID: 10000209})
+		if err != nil {
+			t.Fatalf("resolveDefaultVariantID: %v", err)
+		}
+		if sku != "sku-instock" {
+			t.Fatalf("sku = %q, want sku-instock", sku)
+		}
+	})
+
+	t.Run("Cart.Add trims whitespace around id and mapBasketAddError handles auth keywords", func(t *testing.T) {
+		if se := mapBasketAddError("401", "認証エラーが発生しました"); se.Code != shop.ErrAuthExpired {
+			t.Fatalf("認証 mapped to %s, want ErrAuthExpired", se.Code)
+		}
+		if se := mapBasketAddError("401", "セッションが切れました"); se.Code != shop.ErrAuthExpired {
+			t.Fatalf("セッション mapped to %s, want ErrAuthExpired", se.Code)
+		}
+
+		// Verify Cart.Add trims whitespace before parseItemID (returns ErrAuthRequired for unauthed store, not ErrInvalidInput).
+		s, err := New(t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.Cart().Add(ctx, "  400231:10000209@20478  ", 1, nil)
+		if !shop.IsAuthRequired(err) {
+			t.Fatalf("Add with padded ID err = %v, want ErrAuthRequired", err)
+		}
+	})
+
+	t.Run("flexInt64 rejects float overflow", func(t *testing.T) {
+		var v flexInt64
+		if err := json.Unmarshal([]byte(`1e30`), &v); err == nil {
+			t.Fatal("expected overflow error for 1e30, got nil")
+		}
+		if err := json.Unmarshal([]byte(`"-1e30"`), &v); err == nil {
+			t.Fatal("expected overflow error for \"-1e30\", got nil")
+		}
+		if err := json.Unmarshal([]byte(`9223372036854775808.0`), &v); err == nil {
+			t.Fatal("expected overflow error for 2^63 float, got nil")
+		}
+		if err := json.Unmarshal([]byte(`1980.0`), &v); err != nil || v != 1980 {
+			t.Fatalf("expected 1980 for 1980.0, got (%d, %v)", v, err)
+		}
+	})
+
+	t.Run("Remove post-delete refresh returns ErrAuthExpired when checkoutUser is missing", func(t *testing.T) {
+		cartGets := 0
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cartGets++
+			if cartGets == 1 {
+				_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+					"checkoutUser":     map[string]any{"isLoggedIn": true},
+					"shopDisplayOrder": map[string]any{"cart": []string{"400231"}},
+					"shops":            map[string]any{"400231": map[string]any{"shopId": 400231, "shopName": "Test Shop"}},
+					"shopItems": map[string]any{
+						"400231": map[string]any{
+							"itemDisplayOrder": []string{"OL-1"},
+							"items":            map[string]any{"OL-1": map[string]any{"orderLineId": "OL-1", "itemId": 10000209, "itemName": "A", "price": 1000, "quantity": 1}},
+						},
+					},
+				}, "csrf-0")))
+				return
+			}
+			// Post-delete refresh omits checkoutUser entirely.
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"shopDisplayOrder": map[string]any{"cart": []string{}},
+			}, "")))
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		_, err := s.Cart().Remove(ctx, "OL-1")
+		if !shop.IsAuthExpired(err) {
+			t.Fatalf("err = %v, want ErrAuthExpired when refreshed checkoutUser is nil", err)
 		}
 	})
 }
