@@ -103,6 +103,7 @@ func TestProviderStoreAndNewClientIsolation(t *testing.T) {
 		Reviews:  true,
 		Offers:   true,
 		Variants: true,
+		Cart:     true,
 	}
 	if caps := st.Capabilities(); caps != wantCaps {
 		t.Fatalf("Capabilities() = %+v, want %+v", caps, wantCaps)
@@ -136,10 +137,6 @@ func TestUnsupportedStubs(t *testing.T) {
 		{"PlaceOrder", func() error { _, err := s.PlaceOrder(ctx, "chk-1"); return err }()},
 		{"Addresses", func() error { _, err := s.Addresses(ctx); return err }()},
 		{"PaymentMethods", func() error { _, err := s.PaymentMethods(ctx); return err }()},
-		{"Cart.Add", func() error { _, err := s.Cart().Add(ctx, "shop:123", 1, nil); return err }()},
-		{"Cart.Remove", func() error { _, err := s.Cart().Remove(ctx, "shop:123"); return err }()},
-		{"Cart.View", func() error { _, err := s.Cart().View(ctx); return err }()},
-		{"Cart.Clear", func() error { _, err := s.Cart().Clear(ctx); return err }()},
 	}
 
 	for _, tc := range checks {
