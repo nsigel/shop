@@ -99,11 +99,16 @@ func TestProviderStoreAndNewClientIsolation(t *testing.T) {
 		t.Fatalf("Info() = %+v, unexpected", info)
 	}
 	wantCaps := shop.Capabilities{
-		Search:   true,
-		Reviews:  true,
-		Offers:   true,
-		Variants: true,
-		Cart:     true,
+		Search:          true,
+		Reviews:         true,
+		Offers:          true,
+		Variants:        true,
+		Cart:            true,
+		Checkout:        true,
+		Addresses:       true,
+		PaymentMethods:  true,
+		ShippingOptions: true,
+		Coupons:         true,
 	}
 	if caps := st.Capabilities(); caps != wantCaps {
 		t.Fatalf("Capabilities() = %+v, want %+v", caps, wantCaps)
@@ -119,30 +124,6 @@ func TestProviderStoreAndNewClientIsolation(t *testing.T) {
 	}
 	if store.client.Timeout != httpTimeout {
 		t.Fatalf("store.client.Timeout = %v, want %v", store.client.Timeout, httpTimeout)
-	}
-}
-
-func TestUnsupportedStubs(t *testing.T) {
-	s, err := New(t.TempDir(), nil)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	ctx := context.Background()
-
-	checks := []struct {
-		name string
-		err  error
-	}{
-		{"Checkout", func() error { _, err := s.Checkout(ctx, nil); return err }()},
-		{"PlaceOrder", func() error { _, err := s.PlaceOrder(ctx, "chk-1"); return err }()},
-		{"Addresses", func() error { _, err := s.Addresses(ctx); return err }()},
-		{"PaymentMethods", func() error { _, err := s.PaymentMethods(ctx); return err }()},
-	}
-
-	for _, tc := range checks {
-		if !shop.IsNotSupported(tc.err) {
-			t.Errorf("%s error = %v, want ErrNotSupported", tc.name, tc.err)
-		}
 	}
 }
 
