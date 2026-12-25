@@ -20,10 +20,7 @@ import (
 func seedAuthedStore(t *testing.T, client *http.Client, extraCheckoutCookies []storedCookie) *Store {
 	t.Helper()
 
-	seed, _, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair: %v", err)
-	}
+	seed, _ := generateKeyPair()
 
 	s, err := New(t.TempDir(), client)
 	if err != nil {
@@ -850,10 +847,7 @@ func TestCartView(t *testing.T) {
 		}
 
 		// Verify Max-Age=0 removes a previously absorbed cookie.
-		cs, err := s.newCartSession("rz-1", "ra-1", "rb-1", true)
-		if err != nil {
-			t.Fatalf("newCartSession: %v", err)
-		}
+		cs := s.newCartSession(&authState{RzCookie: "rz-1", RaCookie: "ra-1", RbCookie: "rb-1"}, true)
 		cs.absorbSetCookies(nil, []string{`cart-key="keep=1"; Path=/`, `temp=abc; Path=/`})
 		hdr := cs.cookieHeaderForURL(nil)
 		if !strings.Contains(hdr, "temp=abc") || !strings.Contains(hdr, `cart-key="keep=1"`) {
@@ -1638,10 +1632,7 @@ func TestMapCartStateSubtotalAccuracyAndBuyLater(t *testing.T) {
 
 func TestCookieParsingValidationAndScoping(t *testing.T) {
 	s := seedAuthedStore(t, nil, nil)
-	cs, err := s.newCartSession("rz-1", "ra-1", "rb-1", false)
-	if err != nil {
-		t.Fatalf("newCartSession: %v", err)
-	}
+	cs := s.newCartSession(&authState{RzCookie: "rz-1", RaCookie: "ra-1", RbCookie: "rb-1"}, false)
 
 	cartURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
 	otherPathURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/other/")
@@ -1673,11 +1664,11 @@ func TestCookieParsingValidationAndScoping(t *testing.T) {
 	}
 
 	// Verify single-digit day with UTC/MST also parses cleanly.
-	if _, err := parseCookieExpires("Mon, 2 Jan 2006 15:04:05 UTC"); err != nil {
-		t.Fatalf("parseCookieExpires(single-digit UTC) error: %v", err)
+	if parseFallbackSetCookieExpires("Mon, 2 Jan 2006 15:04:05 UTC").IsZero() {
+		t.Fatal("parseFallbackSetCookieExpires(single-digit UTC) returned zero")
 	}
-	if _, err := parseCookieExpires("Thu, 1-Jan-1970 00:00:00 GMT"); err != nil {
-		t.Fatalf("parseCookieExpires(single-digit hyphen GMT) error: %v", err)
+	if parseFallbackSetCookieExpires("Thu, 1-Jan-1970 00:00:00 GMT").IsZero() {
+		t.Fatal("parseFallbackSetCookieExpires(single-digit hyphen GMT) returned zero")
 	}
 
 	// Verify path-scoped cookie does not leak to non-matching path.
@@ -1989,7 +1980,7 @@ func TestStage4ExtensibilityAndLowFindings(t *testing.T) {
 		s.endpoints.cartBaseURL = cartSrv.URL
 		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
 
-		cs, _, err := s.bootstrapCartSession(ctx)
+		cs, _, _, err := s.bootstrapCartSession(ctx)
 		if err != nil {
 			t.Fatalf("bootstrapCartSession: %v", err)
 		}

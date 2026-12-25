@@ -128,10 +128,7 @@ func TestProviderStoreAndNewClientIsolation(t *testing.T) {
 }
 
 func TestDPoPAndPKCE(t *testing.T) {
-	seed, pub, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair() error: %v", err)
-	}
+	seed, pub := generateKeyPair()
 	if len(seed) != ed25519.SeedSize {
 		t.Fatalf("len(seed) = %d, want %d", len(seed), ed25519.SeedSize)
 	}
@@ -241,10 +238,7 @@ func TestDPoPAndPKCE(t *testing.T) {
 	}
 
 	// Verify PKCE S256 correctness.
-	verifier, challenge, err := generatePKCE()
-	if err != nil {
-		t.Fatalf("generatePKCE() error: %v", err)
-	}
+	verifier, challenge := generatePKCE()
 	rawVerifier, err := base64.RawURLEncoding.DecodeString(verifier)
 	if err != nil || len(rawVerifier) != 32 {
 		t.Fatalf("verifier decoded len = %d, err = %v, want 32 bytes", len(rawVerifier), err)
@@ -255,14 +249,8 @@ func TestDPoPAndPKCE(t *testing.T) {
 		t.Fatalf("challenge = %q, want %q", challenge, wantChallenge)
 	}
 
-	state1, err := generateState()
-	if err != nil {
-		t.Fatalf("generateState() error: %v", err)
-	}
-	state2, err := generateState()
-	if err != nil {
-		t.Fatalf("generateState() error: %v", err)
-	}
+	state1 := generateState()
+	state2 := generateState()
 	if state1 == state2 || len(state1) == 0 {
 		t.Fatalf("generateState() produced non-unique or empty values: %q vs %q", state1, state2)
 	}

@@ -2,8 +2,10 @@ package rakuten
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -159,14 +161,8 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 	if query.MinRating != nil && (math.IsNaN(*query.MinRating) || math.IsInf(*query.MinRating, 0) || *query.MinRating < 0 || *query.MinRating > 5) {
 		return nil, shop.Errorf(shop.ErrInvalidInput, "minRating must be between 0 and 5")
 	}
-	if query.Page < 0 {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "page must be non-negative")
-	}
-	if query.Page > maxSearchPage {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "page must not exceed %d", maxSearchPage)
-	}
-	if query.PageSize < 0 {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "pageSize must be non-negative")
+	if err := validatePagination(query.Page, query.PageSize, maxSearchPage); err != nil {
+		return nil, err
 	}
 
 	sortParam, err := mapSearchSort(query.Sort)
@@ -174,10 +170,7 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 		return nil, err
 	}
 
-	page := query.Page
-	if page == 0 {
-		page = 1
-	}
+	page := max(query.Page, 1)
 	pageSize := clampPageSize(query.PageSize, defaultSearchPageSize, maxSearchPageSize)
 	offset := (page - 1) * pageSize
 
@@ -217,8 +210,7 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 	}
 
 	var rawItems []searchItem
-	var numFound int
-	var effectiveTotal int
+	var numFound, effectiveTotal int
 	if searchMod != nil {
 		rawItems = searchMod.Items
 		if searchMod.Pagination != nil {
@@ -227,22 +219,18 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 		effectiveTotal = effectiveSearchTotal(searchMod.Pagination)
 	}
 
-	limit := min(len(rawItems), pageSize)
-
-	products := make([]shop.ProductSummary, 0, limit)
+	products := make([]shop.ProductSummary, 0, min(len(rawItems), pageSize))
 	for _, item := range rawItems {
 		if len(products) >= pageSize {
 			break
 		}
-		summary, ok := mapSearchItemToSummary(item)
-		if !ok {
-			continue
+		if summary, ok := mapSearchItemToSummary(item); ok {
+			products = append(products, summary)
 		}
-		products = append(products, summary)
 	}
 
 	count := numFound
-	if count <= 0 && len(products) > 0 {
+	if count <= 0 {
 		count = len(products)
 	}
 	consumed := min(countOrganicItems(rawItems), pageSize)
@@ -292,7 +280,7 @@ func mapSearchSort(sort shop.SearchSort) (string, error) {
 }
 
 func hasShopFilter(filters map[string]string) bool {
-	for _, key := range []string{"shop_id", "shopId", "shop_code", "shopCode"} {
+	for _, key := range [...]string{"shop_id", "shopId", "shop_code", "shopCode"} {
 		if strings.TrimSpace(filters[key]) != "" {
 			return true
 		}
@@ -305,12 +293,6 @@ func applySearchFilters(params map[string]any, filters map[string]string) {
 	if len(filters) == 0 {
 		return
 	}
-
-	keys := make([]string, 0, len(filters))
-	for k := range filters {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
 
 	var filterTokens []string
 	seenTokens := make(map[string]struct{})
@@ -326,7 +308,7 @@ func applySearchFilters(params map[string]any, filters map[string]string) {
 		filterTokens = append(filterTokens, tok)
 	}
 
-	for _, rawKey := range keys {
+	for _, rawKey := range slices.Sorted(maps.Keys(filters)) {
 		val := strings.TrimSpace(filters[rawKey])
 		if val == "" {
 			continue
@@ -359,7 +341,7 @@ func applySearchFilters(params map[string]any, filters map[string]string) {
 		case "brand_tags", "brandTags":
 			params["brandTags"] = val
 		case "filters":
-			for _, part := range strings.Split(val, ",") {
+			for part := range strings.SplitSeq(val, ",") {
 				addFilterToken(part)
 			}
 		}
@@ -383,12 +365,11 @@ func effectiveSearchTotal(p *searchPagination) int {
 	if p == nil || p.NumFound <= 0 {
 		return 0
 	}
-	total := p.NumFound
-	if p.Subset > 0 && p.Subset < total {
-		total = p.Subset
+	if p.Subset > 0 {
+		return min(p.NumFound, p.Subset)
 	}
 
-	return total
+	return p.NumFound
 }
 
 func countOrganicItems(items []searchItem) int {
@@ -400,17 +381,6 @@ func countOrganicItems(items []searchItem) int {
 	}
 
 	return n
-}
-
-func clampPageSize(requested, def, max int) int {
-	if requested <= 0 {
-		return def
-	}
-	if requested > max {
-		return max
-	}
-
-	return requested
 }
 
 func searchModuleErrorMessage(raw json.RawMessage) (string, bool) {
@@ -426,11 +396,8 @@ func searchModuleErrorMessage(raw json.RawMessage) (string, bool) {
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err == nil {
 		s = strings.TrimSpace(s)
-		if s == "" {
-			return "", false
-		}
 
-		return s, true
+		return s, s != ""
 	}
 
 	var obj struct {
@@ -487,12 +454,13 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 		switch {
 		case mod.ID == "ichiba_search":
 			var data ichibaSearchModuleData
-			if err := json.Unmarshal(trimmed, &data); err == nil {
-				if msg, hasErr := searchModuleErrorMessage(data.Error); hasErr {
-					return nil, nil, shop.Errorf(shop.ErrStoreError, "rakuten search module error: %s", msg)
-				}
-				searchMod = &data
+			if err := json.Unmarshal(trimmed, &data); err != nil {
+				return nil, nil, shop.Errorf(shop.ErrInternal, "decode rakuten ichiba_search module: %v", err)
 			}
+			if msg, hasErr := searchModuleErrorMessage(data.Error); hasErr {
+				return nil, nil, shop.Errorf(shop.ErrStoreError, "rakuten search module error: %s", msg)
+			}
+			searchMod = &data
 
 		case mod.ID == "genre_tree" || mod.Type == "genre_tree":
 			var data genreTreeModuleData
@@ -518,14 +486,8 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 		case mod.ID == "brand_filter" || mod.Type == "brand_filter":
 			var data brandFilterModuleData
 			if err := json.Unmarshal(trimmed, &data); err == nil && len(data.BrandTags) > 0 {
-				name := strings.TrimSpace(data.Labels["banner.filter.title"])
-				if name == "" {
-					name = "Brand"
-				}
-				label := strings.TrimSpace(data.BrandName)
-				if label == "" {
-					label = name
-				}
+				name := cmp.Or(strings.TrimSpace(data.Labels["banner.filter.title"]), "Brand")
+				label := cmp.Or(strings.TrimSpace(data.BrandName), name)
 				addFacet(shop.SearchFilter{
 					Name: name,
 					Key:  "brand_tags",
@@ -554,27 +516,16 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 					if o.Param != "" && key == grp.ID {
 						key = o.Param
 					}
-					label := strings.TrimSpace(o.Title)
-					if label == "" {
-						label = val
-					}
 					opts = append(opts, shop.SearchFilterOption{
 						Value: val,
-						Label: label,
+						Label: cmp.Or(strings.TrimSpace(o.Title), val),
 					})
 				}
 				if len(opts) == 0 {
 					continue
 				}
-				name := strings.TrimSpace(grp.Title)
-				if name == "" {
-					name = strings.TrimSpace(data.Title)
-				}
-				if name == "" {
-					name = key
-				}
 				addFacet(shop.SearchFilter{
-					Name:    name,
+					Name:    cmp.Or(strings.TrimSpace(grp.Title), strings.TrimSpace(data.Title), key),
 					Key:     key,
 					Options: opts,
 				})
@@ -607,19 +558,11 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 		return shop.ProductSummary{}, false
 	}
 
-	itemURL := strings.TrimSpace(item.OriginalItemURL)
-	if itemURL == "" {
-		itemURL = strings.TrimSpace(item.URL)
-	}
+	itemURL := cmp.Or(strings.TrimSpace(item.OriginalItemURL), strings.TrimSpace(item.URL))
 
 	var imageURL string
 	for _, img := range item.Images {
-		if u := strings.TrimSpace(img.URL); u != "" {
-			imageURL = u
-			break
-		}
-		if u := resolveResizableImageURL(img.ResizableURL); u != "" {
-			imageURL = u
+		if imageURL = cmp.Or(strings.TrimSpace(img.URL), resolveResizableImageURL(img.ResizableURL)); imageURL != "" {
 			break
 		}
 	}
@@ -638,9 +581,6 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 		}
 	}
 
-	availability := mapSearchItemAvailability(item)
-
-	sponsored := isSearchItemSponsored(item.ItemOptions)
 	var badge string
 	if item.ItemOptions != nil && item.ItemOptions.SuperDeal {
 		badge = "Super DEAL"
@@ -680,8 +620,8 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 		ImageURL:     imageURL,
 		Price:        price,
 		Rating:       rating,
-		Availability: availability,
-		Sponsored:    sponsored,
+		Availability: mapSearchItemAvailability(item),
+		Sponsored:    isSearchItemSponsored(item.ItemOptions),
 		Badge:        badge,
 		Attributes:   attrs,
 	}, true

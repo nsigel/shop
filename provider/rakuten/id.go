@@ -25,10 +25,8 @@ func parseItemID(raw string) (itemRef, error) {
 	}
 
 	base, variantID, hasVariant := strings.Cut(raw, "@")
-	if hasVariant {
-		if variantID == "" || !isValidVariantID(variantID) {
-			return itemRef{}, shop.Errorf(shop.ErrInvalidInput, "invalid rakuten product ID %q: invalid variant ID", raw)
-		}
+	if hasVariant && !isValidVariantID(variantID) {
+		return itemRef{}, shop.Errorf(shop.ErrInvalidInput, "invalid rakuten product ID %q: invalid variant ID", raw)
 	}
 
 	shopStr, itemStr, hasColon := strings.Cut(base, ":")
@@ -71,11 +69,33 @@ func jpyMoney(yen int64) shop.Money {
 	}
 }
 
+func validatePagination(page, pageSize, maxPage int) error {
+	if page < 0 {
+		return shop.Errorf(shop.ErrInvalidInput, "page must be non-negative")
+	}
+	if page > maxPage {
+		return shop.Errorf(shop.ErrInvalidInput, "page must not exceed %d", maxPage)
+	}
+	if pageSize < 0 {
+		return shop.Errorf(shop.ErrInvalidInput, "pageSize must be non-negative")
+	}
+
+	return nil
+}
+
+func clampPageSize(requested, def, maxSize int) int {
+	if requested <= 0 {
+		return def
+	}
+
+	return min(requested, maxSize)
+}
+
 func parsePositiveInt64(s string) (int64, bool) {
 	if s == "" {
 		return 0, false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] < '0' || s[i] > '9' {
 			return 0, false
 		}
@@ -89,14 +109,7 @@ func parsePositiveInt64(s string) (int64, bool) {
 }
 
 func isValidVariantID(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
-	}
-
-	return true
+	return s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
 }

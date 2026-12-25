@@ -1,7 +1,9 @@
 package rakuten
 
 import (
+	"cmp"
 	"context"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -19,46 +21,34 @@ type itemScreenData struct {
 }
 
 type itemInfoData struct {
-	ItemCode           string                `json:"itemCode"`
-	ManageNumber       string                `json:"manageNumber"`
-	Title              string                `json:"title"`
-	ItemURL            string                `json:"itemUrl"`
-	ProductDescription string                `json:"productDescription"`
-	SalesDescription   string                `json:"salesDescription"`
-	Availability       *int                  `json:"availability,omitempty"`
-	InventoryType      int                   `json:"inventoryType"`
-	RCategoryID        string                `json:"rCategoryId"`
-	Images             []string              `json:"images"`
-	DisplayPrice       *itemDisplayPrice     `json:"displayPrice,omitempty"`
-	DisplayPoint       *itemDisplayPoint     `json:"displayPoint,omitempty"`
-	DefaultShipping    *itemDefaultShipping  `json:"defaultShipping,omitempty"`
-	Review             *itemReviewSummary    `json:"review,omitempty"`
-	VariantSelectors   []itemVariantSelector `json:"variantSelectors,omitempty"`
-	Variants           []itemVariant         `json:"variants,omitempty"`
-}
-
-type itemDisplayPrice struct {
-	Standard *itemPriceRange `json:"standard,omitempty"`
-}
-
-type itemPriceRange struct {
-	MinimumPrice *float64 `json:"minimumPrice,omitempty"`
-}
-
-type itemDisplayPoint struct {
-	Standard *itemPointRange `json:"standard,omitempty"`
-}
-
-type itemPointRange struct {
-	MinimumPointsCalculation *itemPointCalc `json:"minimumPointsCalculation,omitempty"`
-}
-
-type itemPointCalc struct {
-	Value float64 `json:"value"`
-}
-
-type itemDefaultShipping struct {
-	Standard *itemShippingSummary `json:"standard,omitempty"`
+	ItemCode           string   `json:"itemCode"`
+	ManageNumber       string   `json:"manageNumber"`
+	Title              string   `json:"title"`
+	ItemURL            string   `json:"itemUrl"`
+	ProductDescription string   `json:"productDescription"`
+	SalesDescription   string   `json:"salesDescription"`
+	Availability       *int     `json:"availability,omitempty"`
+	InventoryType      int      `json:"inventoryType"`
+	RCategoryID        string   `json:"rCategoryId"`
+	Images             []string `json:"images"`
+	DisplayPrice       *struct {
+		Standard *struct {
+			MinimumPrice *float64 `json:"minimumPrice,omitempty"`
+		} `json:"standard,omitempty"`
+	} `json:"displayPrice,omitempty"`
+	DisplayPoint *struct {
+		Standard *struct {
+			MinimumPointsCalculation *struct {
+				Value float64 `json:"value"`
+			} `json:"minimumPointsCalculation,omitempty"`
+		} `json:"standard,omitempty"`
+	} `json:"displayPoint,omitempty"`
+	DefaultShipping *struct {
+		Standard *itemShippingSummary `json:"standard,omitempty"`
+	} `json:"defaultShipping,omitempty"`
+	Review           *itemReviewSummary    `json:"review,omitempty"`
+	VariantSelectors []itemVariantSelector `json:"variantSelectors,omitempty"`
+	Variants         []itemVariant         `json:"variants,omitempty"`
 }
 
 type itemShippingSummary struct {
@@ -90,18 +80,16 @@ type itemVariant struct {
 	BackOrderFlag            bool                     `json:"backOrderFlag"`
 	Images                   []string                 `json:"images"`
 	SelectorValues           []itemVariantSelectorVal `json:"selectorValues"`
-	ArticleNumber            *itemArticleNumber       `json:"articleNumber,omitempty"`
-	Attributes               []itemAttribute          `json:"attributes"`
-	Shipping                 *itemVariantShipping     `json:"shipping,omitempty"`
-	DeliveryCaption          string                   `json:"deliveryCaption"`
+	ArticleNumber            *struct {
+		Value string `json:"value"`
+	} `json:"articleNumber,omitempty"`
+	Attributes      []itemAttribute      `json:"attributes"`
+	Shipping        *itemVariantShipping `json:"shipping,omitempty"`
+	DeliveryCaption string               `json:"deliveryCaption"`
 }
 
 type itemVariantSelectorVal struct {
 	Key   string `json:"key"`
-	Value string `json:"value"`
-}
-
-type itemArticleNumber struct {
 	Value string `json:"value"`
 }
 
@@ -203,10 +191,8 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 		description = stripHTML(item.SalesDescription)
 	}
 
-	images := collectProductImages(selected, item.Images)
-
 	var price *shop.Money
-	if yen, ok := variantPriceYen(selected, item.DisplayPrice); ok {
+	if yen, ok := variantPriceYen(selected, item); ok {
 		m := jpyMoney(yen)
 		price = &m
 	}
@@ -238,19 +224,16 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 	var variantInfo *shop.VariantInfo
 	if selected != nil && (len(item.VariantSelectors) > 0 || len(selected.SelectorValues) > 0 || len(item.Variants) > 1 || ref.VariantID != "") {
 		selLookup := newSelectorLookup(item.VariantSelectors)
-		selectedMap := selLookup.mapValues(selected.SelectorValues)
 		variantInfo = &shop.VariantInfo{
 			ParentID: formatItemID(ref.ShopID, ref.ItemID, ""),
-			Selected: selectedMap,
+			Selected: selLookup.mapValues(selected.SelectorValues),
 		}
 	}
-
-	freeShipping := isItemFreeShipping(item, selected, screen.Shipping)
 
 	attrs := map[string]any{
 		"shopId":        ref.ShopID,
 		"itemId":        ref.ItemID,
-		"freeShipping":  freeShipping,
+		"freeShipping":  isItemFreeShipping(item, selected, screen.Shipping),
 		"inventoryType": item.InventoryType,
 	}
 	if item.ItemCode != "" {
@@ -271,7 +254,7 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 	if screen.Shop != nil {
 		attrs["is39Shop"] = screen.Shop.Is39Shop
 	}
-	if pts := itemPoints(item.DisplayPoint); pts > 0 {
+	if pts := itemPoints(item); pts > 0 {
 		attrs["points"] = pts
 	}
 
@@ -281,7 +264,7 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 		Brand:        brand,
 		Description:  description,
 		URL:          strings.TrimSpace(item.ItemURL),
-		Images:       images,
+		Images:       collectProductImages(selected, item.Images),
 		Price:        price,
 		Rating:       rating,
 		Availability: mapProductAvailability(item, selected, screen.Shipping),
@@ -308,70 +291,74 @@ func (s *Store) Variants(ctx context.Context, productID string) (*shop.VariantsR
 	parentID := formatItemID(ref.ShopID, ref.ItemID, "")
 	lookup := newSelectorLookup(item.VariantSelectors)
 
+	type optionKey struct {
+		key, val string
+	}
+	type optionAgg struct {
+		availProductID string
+		availImageURL  string
+		fallbackID     string
+		fallbackImage  string
+	}
+
+	optionIdx := make(map[optionKey]*optionAgg)
 	combinations := make([]shop.VariantCombo, 0, len(item.Variants))
 	for i := range item.Variants {
 		v := &item.Variants[i]
+		prodID := formatItemID(ref.ShopID, ref.ItemID, v.SkuID)
+		avail := variantIsAvailable(item, v)
 		combo := shop.VariantCombo{
 			Values:    lookup.mapValues(v.SelectorValues),
-			ProductID: formatItemID(ref.ShopID, ref.ItemID, v.SkuID),
-			Available: variantIsAvailable(item, v),
+			ProductID: prodID,
+			Available: avail,
 		}
-		if yen, ok := variantPriceYen(v, item.DisplayPrice); ok {
+		if yen, ok := variantPriceYen(v, item); ok {
 			m := jpyMoney(yen)
 			combo.Price = &m
 		}
 		combinations = append(combinations, combo)
+
+		vImg := firstNonEmpty(v.Images)
+		for _, sv := range v.SelectorValues {
+			k := optionKey{key: sv.Key, val: sv.Value}
+			agg := optionIdx[k]
+			if agg == nil {
+				agg = &optionAgg{}
+				optionIdx[k] = agg
+			}
+			if avail {
+				if agg.availProductID == "" {
+					agg.availProductID = prodID
+				}
+				if agg.availImageURL == "" && vImg != "" {
+					agg.availImageURL = vImg
+				}
+			} else {
+				if agg.fallbackID == "" {
+					agg.fallbackID = prodID
+				}
+				if agg.fallbackImage == "" && vImg != "" {
+					agg.fallbackImage = vImg
+				}
+			}
+		}
 	}
 
 	dimensions := make([]shop.VariantDimension, 0, len(item.VariantSelectors))
 	for _, sel := range item.VariantSelectors {
-		dimName := selectorDisplayName(sel)
 		opts := make([]shop.VariantOption, 0, len(sel.Values))
 		for _, sv := range sel.Values {
-			optVal := selectorValueDisplayName(sv)
-			var optProductID string
-			var optImageURL string
-			var optAvailable bool
-
-			for i := range item.Variants {
-				v := &item.Variants[i]
-				if !variantHasSelectorValue(v, sel.Key, sv.Value) {
-					continue
-				}
-				vAvail := variantIsAvailable(item, v)
-				vProdID := formatItemID(ref.ShopID, ref.ItemID, v.SkuID)
-				vImg := firstNonEmpty(v.Images)
-
-				if vAvail {
-					if !optAvailable {
-						optAvailable = true
-						optProductID = vProdID
-						if vImg != "" {
-							optImageURL = vImg
-						}
-					} else if optImageURL == "" && vImg != "" {
-						optImageURL = vImg
-					}
-				} else {
-					if optProductID == "" {
-						optProductID = vProdID
-					}
-					if optImageURL == "" && vImg != "" {
-						optImageURL = vImg
-					}
-				}
+			opt := shop.VariantOption{Value: selectorValueDisplayName(sv)}
+			if agg := optionIdx[optionKey{key: sel.Key, val: sv.Value}]; agg != nil {
+				opt.Available = agg.availProductID != ""
+				opt.ProductID = cmp.Or(agg.availProductID, agg.fallbackID)
+				opt.ImageURL = cmp.Or(agg.availImageURL, agg.fallbackImage)
 			}
-
-			opts = append(opts, shop.VariantOption{
-				Value:     optVal,
-				ProductID: optProductID,
-				Available: optAvailable,
-				ImageURL:  optImageURL,
-			})
+			opts = append(opts, opt)
 		}
 
 		dimensions = append(dimensions, shop.VariantDimension{
-			Name:    dimName,
+			Name:    selectorDisplayName(sel),
 			Options: opts,
 		})
 	}
@@ -398,11 +385,7 @@ func itemAvailabilityBlock(item itemInfoData) (shop.AvailabilityStatus, bool) {
 }
 
 func variantInStock(inventoryType int, v *itemVariant) bool {
-	if v == nil {
-		return false
-	}
-
-	return inventoryType == 0 || v.Quantity == nil || *v.Quantity > 0
+	return v != nil && (inventoryType == 0 || v.Quantity == nil || *v.Quantity > 0)
 }
 
 func selectItemVariant(item itemInfoData, variantID string) (*itemVariant, error) {
@@ -444,14 +427,7 @@ func mapProductAvailability(item itemInfoData, selected *itemVariant, ship *ship
 	}
 
 	caption := itemDeliveryCaption(selected, ship)
-	if selected == nil {
-		return shop.Availability{
-			Status:  shop.AvailabilityInStock,
-			Message: caption,
-		}
-	}
-
-	if variantInStock(item.InventoryType, selected) {
+	if selected == nil || variantInStock(item.InventoryType, selected) {
 		return shop.Availability{
 			Status:  shop.AvailabilityInStock,
 			Message: caption,
@@ -471,7 +447,7 @@ func isValidPositiveFloat(f float64) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 9e18
 }
 
-func parseStandardPrice(raw string) (int64, bool) {
+func parsePositiveYen(raw string) (int64, bool) {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), ",", "")
 	if s == "" {
 		return 0, false
@@ -484,27 +460,28 @@ func parseStandardPrice(raw string) (int64, bool) {
 	return int64(math.Round(f)), true
 }
 
-func variantPriceYen(v *itemVariant, display *itemDisplayPrice) (int64, bool) {
+func variantPriceYen(v *itemVariant, item itemInfoData) (int64, bool) {
 	if v != nil {
 		if v.TaxIncludedStandardPrice != nil && isValidPositiveFloat(*v.TaxIncludedStandardPrice) {
 			return int64(math.Round(*v.TaxIncludedStandardPrice)), true
 		}
-		if yen, ok := parseStandardPrice(v.StandardPrice); ok {
+		if yen, ok := parsePositiveYen(v.StandardPrice); ok {
 			return yen, true
 		}
 	}
-	if display != nil && display.Standard != nil && display.Standard.MinimumPrice != nil && isValidPositiveFloat(*display.Standard.MinimumPrice) {
-		return int64(math.Round(*display.Standard.MinimumPrice)), true
+	if item.DisplayPrice != nil && item.DisplayPrice.Standard != nil && item.DisplayPrice.Standard.MinimumPrice != nil &&
+		isValidPositiveFloat(*item.DisplayPrice.Standard.MinimumPrice) {
+		return int64(math.Round(*item.DisplayPrice.Standard.MinimumPrice)), true
 	}
 
 	return 0, false
 }
 
-func itemPoints(dp *itemDisplayPoint) int64 {
-	if dp == nil || dp.Standard == nil || dp.Standard.MinimumPointsCalculation == nil {
+func itemPoints(item itemInfoData) int64 {
+	if item.DisplayPoint == nil || item.DisplayPoint.Standard == nil || item.DisplayPoint.Standard.MinimumPointsCalculation == nil {
 		return 0
 	}
-	val := dp.Standard.MinimumPointsCalculation.Value
+	val := item.DisplayPoint.Standard.MinimumPointsCalculation.Value
 	if !isValidPositiveFloat(val) {
 		return 0
 	}
@@ -512,12 +489,12 @@ func itemPoints(dp *itemDisplayPoint) int64 {
 	return int64(math.Round(val))
 }
 
-func shippingInfoEntries(ship *shippingInfoData) []*shippingInfoEntry {
+func shippingInfoEntries(ship *shippingInfoData) [3]*shippingInfoEntry {
 	if ship == nil {
-		return nil
+		return [3]*shippingInfoEntry{}
 	}
 
-	return []*shippingInfoEntry{ship.Standard, ship.Base, ship.First}
+	return [3]*shippingInfoEntry{ship.Standard, ship.Base, ship.First}
 }
 
 func isItemFreeShipping(item itemInfoData, selected *itemVariant, ship *shippingInfoData) bool {
@@ -536,27 +513,21 @@ func isItemFreeShipping(item itemInfoData, selected *itemVariant, ship *shipping
 	return false
 }
 
-func parsePositiveJPY(raw string) (int64, bool) {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), ",", "")
-
-	return parsePositiveInt64(cleaned)
-}
-
 func itemShippingFeeYen(item itemInfoData, selected *itemVariant, ship *shippingInfoData) (int64, bool) {
 	if selected != nil && selected.Shipping != nil {
-		if fee, ok := parsePositiveJPY(selected.Shipping.Fee); ok {
+		if fee, ok := parsePositiveYen(selected.Shipping.Fee); ok {
 			return fee, true
 		}
 	}
 	for _, entry := range shippingInfoEntries(ship) {
 		if entry != nil {
-			if fee, ok := parsePositiveJPY(entry.Fee); ok {
+			if fee, ok := parsePositiveYen(entry.Fee); ok {
 				return fee, true
 			}
 		}
 	}
 	if item.DefaultShipping != nil && item.DefaultShipping.Standard != nil {
-		if fee, ok := parsePositiveJPY(item.DefaultShipping.Standard.Fee); ok {
+		if fee, ok := parsePositiveYen(item.DefaultShipping.Standard.Fee); ok {
 			return fee, true
 		}
 	}
@@ -614,20 +585,14 @@ func extractVariantBrandAndSpecs(v *itemVariant, jan string) (brand string, spec
 
 			switch name {
 			case "ブランド名":
-				if brand == "" {
-					brand = vals[0]
-				}
+				brand = cmp.Or(brand, vals[0])
 			case "メーカー名":
-				if fallbackBrand == "" {
-					fallbackBrand = vals[0]
-				}
+				fallbackBrand = cmp.Or(fallbackBrand, vals[0])
 			}
 		}
 	}
 
-	if brand == "" {
-		brand = fallbackBrand
-	}
+	brand = cmp.Or(brand, fallbackBrand)
 	if jan != "" {
 		specs = append(specs, shop.Spec{Name: "JAN", Value: jan})
 	}
@@ -696,18 +661,8 @@ func newSelectorLookup(selectors []itemVariantSelector) selectorLookup {
 func (l selectorLookup) mapValues(vals []itemVariantSelectorVal) map[string]string {
 	out := make(map[string]string, len(vals))
 	for _, sv := range vals {
-		dimName := l.keyToLabel[sv.Key]
-		if dimName == "" {
-			dimName = sv.Key
-		}
-		valLabel := sv.Value
-		if vm, ok := l.valToLabel[sv.Key]; ok {
-			if lbl, ok := vm[sv.Value]; ok && lbl != "" {
-				valLabel = lbl
-			}
-		}
-		if dimName != "" {
-			out[dimName] = valLabel
+		if dimName := cmp.Or(l.keyToLabel[sv.Key], sv.Key); dimName != "" {
+			out[dimName] = cmp.Or(l.valToLabel[sv.Key][sv.Value], sv.Value)
 		}
 	}
 
@@ -715,87 +670,67 @@ func (l selectorLookup) mapValues(vals []itemVariantSelectorVal) map[string]stri
 }
 
 func selectorDisplayName(sel itemVariantSelector) string {
-	if lbl := strings.TrimSpace(sel.Label); lbl != "" {
-		return lbl
-	}
-
-	return strings.TrimSpace(sel.Key)
+	return cmp.Or(strings.TrimSpace(sel.Label), strings.TrimSpace(sel.Key))
 }
 
 func selectorValueDisplayName(sv itemVariantSelectorValue) string {
-	if lbl := strings.TrimSpace(sv.Label); lbl != "" {
-		return lbl
-	}
-
-	return strings.TrimSpace(sv.Value)
-}
-
-func variantHasSelectorValue(v *itemVariant, key, value string) bool {
-	for _, sv := range v.SelectorValues {
-		if sv.Key == key && sv.Value == value {
-			return true
-		}
-	}
-
-	return false
+	return cmp.Or(strings.TrimSpace(sv.Label), strings.TrimSpace(sv.Value))
 }
 
 // stripHTML removes HTML markup and decodes entities into clean plain text
-// using golang.org/x/net/html.
+// using a streaming html.Tokenizer.
 func stripHTML(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
 
-	doc, err := html.Parse(strings.NewReader(raw))
-	if err != nil {
-		return strings.TrimSpace(raw)
-	}
-
 	var b strings.Builder
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode {
-			switch n.Data {
+	tokens := html.NewTokenizer(strings.NewReader(raw))
+	skipDepth := 0
+
+	for {
+		tt := tokens.Next()
+		if tt == html.ErrorToken {
+			if tokens.Err() != io.EOF && b.Len() == 0 {
+				return strings.TrimSpace(raw)
+			}
+			break
+		}
+
+		switch tt {
+		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
+			nameBytes, _ := tokens.TagName()
+			tag := string(nameBytes)
+			switch tag {
 			case "script", "style", "noscript":
-				return
-			case "br", "hr":
-				b.WriteByte('\n')
-				return
-			case "p", "div", "li", "tr", "section", "article", "blockquote", "dt", "dd",
+				switch tt {
+				case html.StartTagToken:
+					skipDepth++
+				case html.EndTagToken:
+					if skipDepth > 0 {
+						skipDepth--
+					}
+				}
+			case "br", "hr", "p", "div", "li", "tr", "section", "article", "blockquote", "dt", "dd",
 				"h1", "h2", "h3", "h4", "h5", "h6", "center", "table", "ul", "ol":
-				b.WriteByte('\n')
-				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					walk(c)
+				if skipDepth == 0 {
+					b.WriteByte('\n')
 				}
-				b.WriteByte('\n')
-				return
 			case "td", "th":
-				b.WriteByte(' ')
-				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					walk(c)
+				if skipDepth == 0 {
+					b.WriteByte(' ')
 				}
-				b.WriteByte(' ')
-				return
+			}
+		case html.TextToken:
+			if skipDepth == 0 {
+				b.WriteString(html.UnescapeString(string(tokens.Text())))
 			}
 		}
-
-		if n.Type == html.TextNode {
-			b.WriteString(n.Data)
-			return
-		}
-
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
 	}
 
-	walk(doc)
-
-	rawLines := strings.Split(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\n")
-	lines := make([]string, 0, len(rawLines))
+	var lines []string
 	blankPending := false
-	for _, line := range rawLines {
+	for line := range strings.SplitSeq(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\n") {
 		cleaned := strings.Join(strings.Fields(line), " ")
 		if cleaned == "" {
 			if len(lines) > 0 {

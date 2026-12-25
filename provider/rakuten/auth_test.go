@@ -338,10 +338,7 @@ func TestWhoAmIRefresh401RetryAndLogout(t *testing.T) {
 	configDir := t.TempDir()
 	ctx := context.Background()
 
-	seed, _, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair: %v", err)
-	}
+	seed, _ := generateKeyPair()
 
 	var (
 		mu            sync.Mutex
@@ -536,10 +533,7 @@ func TestEnsureCookiesRefreshesExpiredAndRotates(t *testing.T) {
 	configDir := t.TempDir()
 	ctx := context.Background()
 
-	seed, _, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair: %v", err)
-	}
+	seed, _ := generateKeyPair()
 
 	var (
 		mu      sync.Mutex
@@ -593,12 +587,12 @@ func TestEnsureCookiesRefreshesExpiredAndRotates(t *testing.T) {
 		t.Fatalf("saveAuthLocked: %v", err)
 	}
 
-	rz, ra, rb, err := s.ensureCookies(ctx, false)
+	auth, err := s.ensureCookies(ctx, false)
 	if err != nil {
 		t.Fatalf("ensureCookies() error: %v", err)
 	}
-	if rz != "existing-rz" || ra != "val-1" || rb != "val-2" {
-		t.Fatalf("cookies = (%q, %q, %q), want (existing-rz, val-1, val-2)", rz, ra, rb)
+	if auth.RzCookie != "existing-rz" || auth.RaCookie != "val-1" || auth.RbCookie != "val-2" {
+		t.Fatalf("cookies = (%q, %q, %q), want (existing-rz, val-1, val-2)", auth.RzCookie, auth.RaCookie, auth.RbCookie)
 	}
 
 	mu.Lock()
@@ -612,10 +606,7 @@ func TestConcurrentEnsureAccessToken(t *testing.T) {
 	configDir := t.TempDir()
 	ctx := context.Background()
 
-	seed, _, err := generateKeyPair()
-	if err != nil {
-		t.Fatalf("generateKeyPair: %v", err)
-	}
+	seed, _ := generateKeyPair()
 
 	var refreshCalls atomic.Int32
 	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

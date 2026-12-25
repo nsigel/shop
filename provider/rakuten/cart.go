@@ -1,12 +1,12 @@
 package rakuten
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -21,19 +21,6 @@ const (
 
 type cartImpl struct {
 	store *Store
-}
-
-type basketWrapperEnvelopeRequest struct {
-	Common   basketWrapperCommon                       `json:"common"`
-	Features map[string]basketWrapperFeatureReqWrapper `json:"features"`
-}
-
-type basketWrapperCommon struct {
-	Params map[string]any `json:"params"`
-}
-
-type basketWrapperFeatureReqWrapper struct {
-	Params basketWrapperParams `json:"params"`
 }
 
 type basketWrapperParams struct {
@@ -69,8 +56,6 @@ type basketWrapperActionResult struct {
 
 type basketWrapperActionResponse struct {
 	ResultCode    flexString `json:"resultCode"`
-	ManageID      string     `json:"manageId,omitempty"`
-	SessionKey    string     `json:"sessionKey,omitempty"`
 	ResultMessage string     `json:"resultMessage,omitempty"`
 }
 
@@ -96,28 +81,20 @@ func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *sh
 	}
 
 	// Fail fast with ErrAuthRequired before issuing guest itemscreen lookups.
-	state, err := c.store.loadAuth()
-	if err != nil {
+	if _, err := c.store.loadAuthenticatedAuth(); err != nil {
 		return nil, err
-	}
-	if state == nil || !state.isAuthenticated() {
-		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", c.store.handle)
 	}
 
 	variantID := ref.VariantID
 	if variantID == "" {
-		resolved, resolveErr := c.resolveDefaultVariantID(ctx, ref)
-		if resolveErr != nil {
-			return nil, resolveErr
+		if variantID, err = c.resolveDefaultVariantID(ctx, ref); err != nil {
+			return nil, err
 		}
-		variantID = resolved
 	}
 
-	reqBody := basketWrapperEnvelopeRequest{
-		Common: basketWrapperCommon{
-			Params: map[string]any{},
-		},
-		Features: map[string]basketWrapperFeatureReqWrapper{
+	reqBody := bffEnvelopeRequest{
+		Common: bffCommon{Params: map[string]any{}},
+		Features: map[string]bffFeatureRequest{
 			basketWrapperFeatureKey: {
 				Params: basketWrapperParams{
 					ClientCode:     basketWrapperClientCode,
@@ -136,9 +113,7 @@ func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *sh
 								InfoMap:     map[string]any{},
 							},
 						},
-						{
-							Service: "createCartSessionKey",
-						},
+						{Service: "createCartSessionKey"},
 					},
 				},
 			},
@@ -149,7 +124,6 @@ func (c *cartImpl) Add(ctx context.Context, id string, quantity int, options *sh
 	if err := c.store.doBFFAuthed(ctx, basketWrapperAddPath, reqBody, basketWrapperFeatureKey, &respData); err != nil {
 		return nil, err
 	}
-
 	if err := validateBasketAddResult(&respData); err != nil {
 		return nil, err
 	}
@@ -167,21 +141,18 @@ func (c *cartImpl) resolveDefaultVariantID(ctx context.Context, ref itemRef) (st
 	if _, blocked := itemAvailabilityBlock(item); blocked {
 		return "", shop.Errorf(shop.ErrOutOfStock, "rakuten item %s is out of stock or unavailable", formatItemID(ref.ShopID, ref.ItemID, ""))
 	}
-
 	if len(item.Variants) == 0 {
 		return "", nil
 	}
 
 	// Prefer immediately in-stock variants over backorder-only variants.
 	for i := range item.Variants {
-		v := &item.Variants[i]
-		if variantInStock(item.InventoryType, v) {
+		if v := &item.Variants[i]; variantInStock(item.InventoryType, v) {
 			return strings.TrimSpace(v.SkuID), nil
 		}
 	}
 	for i := range item.Variants {
-		v := &item.Variants[i]
-		if variantIsAvailable(item, v) {
+		if v := &item.Variants[i]; variantIsAvailable(item, v) {
 			return strings.TrimSpace(v.SkuID), nil
 		}
 	}
@@ -198,12 +169,10 @@ func validateBasketAddResult(resp *basketWrapperResponseData) error {
 		if action.Service != "addItem" {
 			continue
 		}
-
 		code := strings.TrimSpace(string(action.Response.ResultCode))
 		if code == "0" {
 			return nil
 		}
-
 		return mapBasketAddError(code, strings.TrimSpace(action.Response.ResultMessage))
 	}
 
@@ -213,11 +182,7 @@ func validateBasketAddResult(resp *basketWrapperResponseData) error {
 func mapBasketAddError(code, message string) *shop.Error {
 	lower := strings.ToLower(message)
 	lowerCode := strings.ToLower(code)
-
-	detail := message
-	if detail == "" {
-		detail = "addItem failed"
-	}
+	detail := cmp.Or(message, "addItem failed")
 
 	isQtyLimit := containsAny(lower,
 		"quantity", "limit", "maximum", "max ",
@@ -252,14 +217,18 @@ func containsAny(s string, substrs ...string) bool {
 	return false
 }
 
+func (s *Store) viewCartWithAuth(ctx context.Context) (*shop.CartContents, *authState, error) {
+	_, state, auth, err := s.bootstrapCartSession(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mapCartState(state), auth, nil
+}
+
 // View returns the current authenticated Rakuten Ichiba cart snapshot.
 func (c *cartImpl) View(ctx context.Context) (*shop.CartContents, error) {
-	_, state, err := c.store.bootstrapCartSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return mapCartState(state), nil
+	cart, _, err := c.store.viewCartWithAuth(ctx)
+	return cart, err
 }
 
 // Remove removes all active cart line items matching id (by exact orderLineId,
@@ -270,7 +239,7 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 		return nil, shop.Errorf(shop.ErrInvalidInput, "product ID is required")
 	}
 
-	cs, state, err := c.store.bootstrapCartSession(ctx)
+	cs, state, _, err := c.store.bootstrapCartSession(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -281,22 +250,16 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 	matched := make([]activeCartLine, 0, len(lines))
 	matchedIDs := make(map[string]struct{})
 	for _, line := range lines {
-		isMatch := false
-		if line.orderLineID == id {
-			isMatch = true
-		} else if parseErr == nil {
-			if ref.VariantID != "" {
-				isMatch = line.shopID == ref.ShopID && line.itemID == ref.ItemID && line.variantID == ref.VariantID
-			} else {
-				isMatch = line.shopID == ref.ShopID && line.itemID == ref.ItemID
-			}
+		isMatch := line.orderLineID == id
+		if !isMatch && parseErr == nil {
+			isMatch = line.shopID == ref.ShopID && line.itemID == ref.ItemID &&
+				(ref.VariantID == "" || line.variantID == ref.VariantID)
 		}
 		if isMatch {
 			matched = append(matched, line)
 			matchedIDs[line.orderLineID] = struct{}{}
 		}
 	}
-
 	if len(matched) == 0 {
 		return nil, shop.Errorf(shop.ErrNotFound, "item %q not in cart", id)
 	}
@@ -309,71 +272,56 @@ func (c *cartImpl) Remove(ctx context.Context, id string) (*shop.CartContents, e
 		}
 	}
 
-	var lastResp cartStatePayload
-	removedCount := 0
-	for _, line := range matched {
-		lastResp = cartStatePayload{}
-		path := fmt.Sprintf("/cart/shops/%s/items/%s", url.PathEscape(line.shopIDStr), url.PathEscape(line.orderLineID))
-		reqBody := deleteCartItemRequest{
-			AggregatedShops: allActiveShops,
-		}
-		if err := cs.doUIAPI(ctx, http.MethodDelete, path, reqBody, true, &lastResp); err != nil {
-			return nil, annotatePartialDeleteError(err, removedCount, len(matched), line.orderLineID)
-		}
-		removedCount++
-	}
-
-	if len(matched) == 1 && isCompleteDeleteResponse(&lastResp, allActiveShops, expectedRemainingShops) {
-		return mapCartState(&lastResp), nil
-	}
-
-	refreshed, err := cs.loadCartState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if refreshed == nil || refreshed.CheckoutUser == nil || !refreshed.CheckoutUser.IsLoggedIn {
-		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart session not authenticated; run 'shop login --store %s' again", c.store.handle)
-	}
-
-	return mapCartState(refreshed), nil
+	return c.deleteLinesAndRefresh(ctx, cs, matched, allActiveShops, false, func(last *cartStatePayload) bool {
+		return len(matched) == 1 && isCompleteDeleteResponse(last, allActiveShops, expectedRemainingShops)
+	})
 }
 
 // Clear removes every active (non-buy-later) line item from the Rakuten cart.
 func (c *cartImpl) Clear(ctx context.Context) (*shop.CartContents, error) {
-	cs, state, err := c.store.bootstrapCartSession(ctx)
+	cs, state, _, err := c.store.bootstrapCartSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	lines := orderedActiveLines(state)
 	if len(lines) == 0 {
-		return &shop.CartContents{
-			Items:    []shop.CartEntry{},
-			Subtotal: jpyMoney(0),
-		}, nil
+		return &shop.CartContents{Items: []shop.CartEntry{}, Subtotal: jpyMoney(0)}, nil
 	}
 
-	allActiveShops := activeShopIDs(lines)
+	return c.deleteLinesAndRefresh(ctx, cs, lines, activeShopIDs(lines), true, func(last *cartStatePayload) bool {
+		return last.hasCartState() && len(orderedActiveLines(last)) == 0
+	})
+}
 
-	var lastResp cartStatePayload
-	removedCount := 0
-	for _, line := range lines {
+func (c *cartImpl) deleteLinesAndRefresh(
+	ctx context.Context,
+	cs *cartSession,
+	targets []activeCartLine,
+	allActiveShops []string,
+	ignoreNotFound bool,
+	canUseLastResp func(*cartStatePayload) bool,
+) (*shop.CartContents, error) {
+	var (
+		lastResp     cartStatePayload
+		removedCount int
+	)
+	reqBody := deleteCartItemRequest{AggregatedShops: allActiveShops}
+
+	for _, line := range targets {
 		lastResp = cartStatePayload{}
 		path := fmt.Sprintf("/cart/shops/%s/items/%s", url.PathEscape(line.shopIDStr), url.PathEscape(line.orderLineID))
-		reqBody := deleteCartItemRequest{
-			AggregatedShops: allActiveShops,
-		}
 		if err := cs.doUIAPI(ctx, http.MethodDelete, path, reqBody, true, &lastResp); err != nil {
-			if shop.IsNotFound(err) {
+			if ignoreNotFound && shop.IsNotFound(err) {
 				lastResp = cartStatePayload{}
 				continue
 			}
-			return nil, annotatePartialDeleteError(err, removedCount, len(lines), line.orderLineID)
+			return nil, annotatePartialDeleteError(err, removedCount, len(targets), line.orderLineID)
 		}
 		removedCount++
 	}
 
-	if lastResp.hasCartState() && len(orderedActiveLines(&lastResp)) == 0 {
+	if canUseLastResp(&lastResp) {
 		return mapCartState(&lastResp), nil
 	}
 
@@ -400,7 +348,6 @@ func annotatePartialDeleteError(err error, removedCount, totalMatched int, faile
 			"failedOrderLineId": failedOrderLineID,
 		})
 	}
-
 	return err
 }
 
@@ -417,7 +364,6 @@ func activeShopIDs(lines []activeCartLine) []string {
 		seen[line.shopIDStr] = struct{}{}
 		shops = append(shops, line.shopIDStr)
 	}
-
 	return shops
 }
 
@@ -431,13 +377,11 @@ func isCompleteDeleteResponse(resp *cartStatePayload, initialActiveShops []strin
 	for _, sid := range respShops {
 		respShopSet[sid] = struct{}{}
 	}
-
 	for sid := range expectedRemainingShops {
 		if _, ok := respShopSet[sid]; !ok {
 			return false
 		}
 	}
-
 	if len(initialActiveShops) <= 1 {
 		return true
 	}
@@ -450,7 +394,6 @@ func isCompleteDeleteResponse(resp *cartStatePayload, initialActiveShops []strin
 			return false
 		}
 	}
-
 	return true
 }
 
@@ -469,27 +412,26 @@ func orderedActiveLines(state *cartStatePayload) []activeCartLine {
 		return nil
 	}
 
-	shopOrder := orderedShopIDs(state)
-	lines := make([]activeCartLine, 0)
+	var preferredShops []flexString
+	if state.ShopDisplayOrder != nil {
+		preferredShops = state.ShopDisplayOrder.Cart
+	}
 
-	for _, shopIDStr := range shopOrder {
-		si, ok := state.ShopItems[shopIDStr]
-		if !ok || len(si.Items) == 0 {
+	var lines []activeCartLine
+	for _, shopIDStr := range orderedMapKeys(state.ShopItems, preferredShops, nil) {
+		si := state.ShopItems[shopIDStr]
+		if len(si.Items) == 0 {
 			continue
 		}
 		shopData := state.Shops[shopIDStr]
 
-		lineOrder := orderedLineIDs(si)
-		for _, orderLineID := range lineOrder {
-			item, exists := si.Items[orderLineID]
-			if !exists || item.IsBuyLater {
+		for _, orderLineID := range orderedMapKeys(si.Items, si.ItemDisplayOrder, nil) {
+			item := si.Items[orderLineID]
+			if item.IsBuyLater {
 				continue
 			}
 
-			resolvedOrderLineID := strings.TrimSpace(orderLineID)
-			if resolvedOrderLineID == "" {
-				resolvedOrderLineID = strings.TrimSpace(item.OrderLineID)
-			}
+			resolvedOrderLineID := cmp.Or(strings.TrimSpace(orderLineID), strings.TrimSpace(item.OrderLineID))
 			if resolvedOrderLineID == "" {
 				continue
 			}
@@ -502,10 +444,7 @@ func orderedActiveLines(state *cartStatePayload) []activeCartLine {
 				shopID = int64(shopData.ShopID)
 			}
 
-			variantID := extractVariantIDFromURL(item.ItemURL)
-			if variantID == "" {
-				variantID = strings.TrimSpace(string(item.VariantID))
-			}
+			variantID := cmp.Or(extractVariantIDFromURL(item.ItemURL), strings.TrimSpace(string(item.VariantID)))
 
 			lines = append(lines, activeCartLine{
 				shopIDStr:   shopIDStr,
@@ -520,64 +459,6 @@ func orderedActiveLines(state *cartStatePayload) []activeCartLine {
 	}
 
 	return lines
-}
-
-func orderedShopIDs(state *cartStatePayload) []string {
-	seen := make(map[string]struct{}, len(state.ShopItems))
-	order := make([]string, 0, len(state.ShopItems))
-
-	if state.ShopDisplayOrder != nil {
-		for _, raw := range state.ShopDisplayOrder.Cart {
-			sid := strings.TrimSpace(string(raw))
-			if sid == "" {
-				continue
-			}
-			if _, ok := seen[sid]; ok {
-				continue
-			}
-			seen[sid] = struct{}{}
-			order = append(order, sid)
-		}
-	}
-
-	extra := make([]string, 0)
-	for sid := range state.ShopItems {
-		if _, ok := seen[sid]; !ok {
-			extra = append(extra, sid)
-		}
-	}
-	sort.Strings(extra)
-	order = append(order, extra...)
-
-	return order
-}
-
-func orderedLineIDs(si cartShopItems) []string {
-	seen := make(map[string]struct{}, len(si.Items))
-	order := make([]string, 0, len(si.Items))
-
-	for _, lid := range si.ItemDisplayOrder {
-		lid = strings.TrimSpace(lid)
-		if lid == "" {
-			continue
-		}
-		if _, ok := seen[lid]; ok {
-			continue
-		}
-		seen[lid] = struct{}{}
-		order = append(order, lid)
-	}
-
-	extra := make([]string, 0)
-	for lid := range si.Items {
-		if _, ok := seen[lid]; !ok {
-			extra = append(extra, lid)
-		}
-	}
-	sort.Strings(extra)
-	order = append(order, extra...)
-
-	return order
 }
 
 func mapCartState(state *cartStatePayload) *shop.CartContents {
@@ -641,20 +522,15 @@ func mapCartState(state *cartStatePayload) *shop.CartContents {
 		if len(item.Skus) > 0 {
 			selected := make(map[string]string, len(item.Skus))
 			for _, sku := range item.Skus {
-				axis := strings.TrimSpace(sku.AxisName)
-				choice := strings.TrimSpace(sku.AxisChoiceName)
-				if axis != "" {
-					selected[axis] = choice
+				if axis := strings.TrimSpace(sku.AxisName); axis != "" {
+					selected[axis] = strings.TrimSpace(sku.AxisChoiceName)
 				}
 			}
 			var parentID string
 			if line.shopID > 0 && line.itemID > 0 {
 				parentID = formatItemID(line.shopID, line.itemID, "")
 			}
-			variantInfo = &shop.VariantInfo{
-				ParentID: parentID,
-				Selected: selected,
-			}
+			variantInfo = &shop.VariantInfo{ParentID: parentID, Selected: selected}
 		}
 
 		attrs := map[string]any{
@@ -707,15 +583,13 @@ func mapCartState(state *cartStatePayload) *shop.CartContents {
 			if sumSub, ok := state.ShopItemSubtotals["SUM"]; ok && canTrustSubtotal(sumSub, activeQty, computedSubtotal, hasAnyBuyLater) {
 				subtotal = int64(sumSub.ItemTotalPrice)
 			} else {
-				var shopSubSum int64
 				for _, sid := range activeShops {
 					if sub, ok := state.ShopItemSubtotals[sid]; ok && canTrustSubtotal(sub, shopActiveQty[sid], shopComputedSubtotal[sid], shopHasBuyLater[sid]) {
-						shopSubSum += int64(sub.ItemTotalPrice)
+						subtotal += int64(sub.ItemTotalPrice)
 					} else {
-						shopSubSum += shopComputedSubtotal[sid]
+						subtotal += shopComputedSubtotal[sid]
 					}
 				}
-				subtotal = shopSubSum
 			}
 		}
 		if subtotal == 0 {
@@ -745,19 +619,13 @@ func canTrustSubtotal(sub cartShopItemSubtotal, expectedQty int, computed int64,
 		}
 		return int64(sub.ItemTotalPrice) == computed
 	}
-
 	return true
 }
 
 func extractVariantIDFromURL(rawURL string) string {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-	u, err := url.Parse(rawURL)
+	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return ""
 	}
-
 	return strings.TrimSpace(u.Query().Get("variantId"))
 }

@@ -843,8 +843,8 @@ func TestAddressesAndPaymentMethods(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("47 prefecture mapping table", func(t *testing.T) {
-		if len(jpPrefectures) != 47 {
-			t.Fatalf("len(jpPrefectures) = %d, want 47", len(jpPrefectures))
+		if len(jpPrefectures)-1 != 47 {
+			t.Fatalf("len(jpPrefectures)-1 = %d, want 47", len(jpPrefectures)-1)
 		}
 		cases := map[string]string{
 			"01": "Hokkaido",
@@ -1613,10 +1613,7 @@ func TestCheckoutCookiesFreshnessDeletionAndHostOnlyScoping(t *testing.T) {
 			t.Fatalf("saveAuth: %v", err)
 		}
 
-		cs, err := s.newCartSession("rz-val-1", "ra-val-1", "rb-val-1", true)
-		if err != nil {
-			t.Fatalf("newCartSession: %v", err)
-		}
+		cs := s.newCartSession(st, true)
 		cartU, _ := url.Parse(s.endpoints.cartBaseURL + "/cart/")
 		hdr := cs.cookieHeaderForURL(cartU)
 
@@ -1635,10 +1632,7 @@ func TestCheckoutCookiesFreshnessDeletionAndHostOnlyScoping(t *testing.T) {
 		st.RzExpiry = fixedNow.Add(12 * time.Hour).Format(time.RFC3339)
 		_ = s.saveAuth(st)
 
-		cs2, err := s.newCartSession("rz-riam-rotated", "ra-val-1", "rb-val-1", true)
-		if err != nil {
-			t.Fatalf("newCartSession(rotated): %v", err)
-		}
+		cs2 := s.newCartSession(st, true)
 		hdr2 := cs2.cookieHeaderForURL(cartU)
 		if !strings.Contains(hdr2, "Rz=rz-riam-rotated") || strings.Contains(hdr2, "rz-fresher-stepup") {
 			t.Errorf("expected rotated RIAM Rz (+12h) to beat persisted step-up Rz (+6h): %q", hdr2)
@@ -1669,10 +1663,8 @@ func TestCheckoutCookiesFreshnessDeletionAndHostOnlyScoping(t *testing.T) {
 			t.Fatalf("Login(checkout_callback) error: %v", err)
 		}
 
-		cs, err := s.newCartSession("rz-val-1", "ra-val-1", "rb-val-1", true)
-		if err != nil {
-			t.Fatalf("newCartSession: %v", err)
-		}
+		st, _ := s.loadAuth()
+		cs := s.newCartSession(st, true)
 
 		spURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
 		uiURL, _ := url.Parse("https://ui-api.cart.step.rakuten.co.jp/cart/submit")
@@ -2305,7 +2297,7 @@ func TestCheckoutURLAndCompletePathHardening(t *testing.T) {
 
 	t.Run("resolveCheckoutNavigationURL rejects non-HTTP schemes and foreign hosts", func(t *testing.T) {
 		s := seedAuthedStore(t, nil, nil)
-		cs, _ := s.newCartSession("rz", "ra", "rb", false)
+		cs := s.newCartSession(&authState{RzCookie: "rz", RaCookie: "ra", RbCookie: "rb"}, false)
 
 		for _, bad := range []string{
 			"",
@@ -2513,13 +2505,13 @@ func TestLiveStep1PaymentCategoriesPointsAndNestedMessages(t *testing.T) {
 		}
 	}
 
-	// 3. Verify step1PointsUsage.UsePointsAndCash unmarshals both number and string.
+	// 3. Verify step1PointsUsage flexInt64 unmarshals both number and string.
 	var puNum, puStr step1PointsUsage
-	if err := json.Unmarshal([]byte(`{"usePointsAndCash": 750}`), &puNum); err != nil || int64(puNum.UsePointsAndCash) != 750 {
-		t.Errorf("UsePointsAndCash number = %d (err=%v), want 750", puNum.UsePointsAndCash, err)
+	if err := json.Unmarshal([]byte(`{"remainingPoints": 750}`), &puNum); err != nil || int64(puNum.RemainingPoints) != 750 {
+		t.Errorf("RemainingPoints number = %d (err=%v), want 750", puNum.RemainingPoints, err)
 	}
-	if err := json.Unmarshal([]byte(`{"usePointsAndCash": "1250"}`), &puStr); err != nil || int64(puStr.UsePointsAndCash) != 1250 {
-		t.Errorf("UsePointsAndCash string = %d (err=%v), want 1250", puStr.UsePointsAndCash, err)
+	if err := json.Unmarshal([]byte(`{"remainingPoints": "1250"}`), &puStr); err != nil || int64(puStr.RemainingPoints) != 1250 {
+		t.Errorf("RemainingPoints string = %d (err=%v), want 1250", puStr.RemainingPoints, err)
 	}
 
 	// 4. Verify step1Messages handles flat string, flat array, empty nested object cleanly.
