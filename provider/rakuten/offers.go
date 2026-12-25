@@ -26,9 +26,18 @@ func (s *Store) Offers(ctx context.Context, productID string, opts *shop.OffersQ
 	if err := validateOfferCondition(opts.Condition); err != nil {
 		return nil, err
 	}
+	if opts.Page < 0 {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "page must be non-negative")
+	}
+	if opts.Page > maxSearchPage {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "page must not exceed %d", maxSearchPage)
+	}
+	if opts.PageSize < 0 {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "pageSize must be non-negative")
+	}
 
 	page := opts.Page
-	if page <= 0 {
+	if page == 0 {
 		page = 1
 	}
 	pageSize := clampPageSize(opts.PageSize, defaultSearchPageSize, maxSearchPageSize)
@@ -38,7 +47,7 @@ func (s *Store) Offers(ctx context.Context, productID string, opts *shop.OffersQ
 		return nil, err
 	}
 
-	selected, err := selectItemVariant(screen.Item.Variants, ref.VariantID)
+	selected, err := selectItemVariant(screen.Item, ref.VariantID)
 	if err != nil {
 		return nil, err
 	}
@@ -55,35 +64,102 @@ func (s *Store) Offers(ctx context.Context, productID string, opts *shop.OffersQ
 			"items":  pageSize,
 			"sort":   offersSortPricePlusShipping,
 		}
+		if condParam := mapOfferConditionToSearchParam(opts.Condition); condParam != "" {
+			params["condition"] = condParam
+		}
 
 		resp, err := s.doDynamicSearch(ctx, params)
 		if err != nil {
 			return nil, err
 		}
 
-		searchMod, _ := extractSearchModules(resp.Modules)
+		searchMod, _, err := extractSearchModules(resp.Modules)
+		if err != nil {
+			return nil, err
+		}
 		if searchMod != nil && len(searchMod.Items) > 0 {
-			offers := make([]shop.Offer, 0, min(len(searchMod.Items), pageSize))
+			type offerKey struct {
+				shopID    int64
+				itemID    int64
+				variantID string
+			}
+			type offerEntry struct {
+				key       offerKey
+				offer     shop.Offer
+				sponsored bool
+			}
+
+			entries := make([]offerEntry, 0, min(len(searchMod.Items), pageSize))
+			indexByKey := make(map[offerKey]int, len(searchMod.Items))
+
 			for _, item := range searchMod.Items {
-				if len(offers) >= pageSize {
-					break
-				}
-				if !matchesOfferCondition(item.ItemOptions, opts.Condition) {
+				cond := mapSearchItemCondition(item.ItemOptions)
+				if opts.Condition != shop.ConditionAny && cond != opts.Condition {
 					continue
 				}
-				offer, ok := mapSearchItemToOffer(item, ref, jan)
+				shopID, itemID, ok := extractShopAndItemID(item)
 				if !ok {
 					continue
 				}
-				offers = append(offers, offer)
+				offer, ok := mapSearchItemToOffer(item, jan)
+				if !ok {
+					continue
+				}
+
+				key := offerKey{
+					shopID:    shopID,
+					itemID:    itemID,
+					variantID: item.VariantID,
+				}
+				sponsored := isSearchItemSponsored(item.ItemOptions)
+
+				if idx, exists := indexByKey[key]; exists {
+					if entries[idx].sponsored && !sponsored {
+						entries[idx] = offerEntry{key: key, offer: offer, sponsored: false}
+					}
+					continue
+				}
+				if len(entries) >= pageSize {
+					continue
+				}
+				indexByKey[key] = len(entries)
+				entries = append(entries, offerEntry{key: key, offer: offer, sponsored: sponsored})
 			}
 
-			var numFound int
-			if searchMod.Pagination != nil {
-				numFound = searchMod.Pagination.NumFound
+			targetVariantID := ref.VariantID
+			if targetVariantID == "" && selected != nil {
+				targetVariantID = selected.SkuID
 			}
-			processed := min(len(searchMod.Items), pageSize)
-			hasMore := len(offers) > 0 && offset+processed < numFound
+			buyBoxIdx := -1
+			if targetVariantID != "" {
+				for i, e := range entries {
+					if e.key.shopID == ref.ShopID && e.key.itemID == ref.ItemID && e.key.variantID == targetVariantID {
+						buyBoxIdx = i
+						break
+					}
+				}
+			}
+			if buyBoxIdx < 0 {
+				for i, e := range entries {
+					if e.key.shopID == ref.ShopID && e.key.itemID == ref.ItemID {
+						buyBoxIdx = i
+						break
+					}
+				}
+			}
+
+			offers := make([]shop.Offer, len(entries))
+			for i, e := range entries {
+				o := e.offer
+				if i == buyBoxIdx {
+					o.IsBuyBox = true
+				}
+				offers[i] = o
+			}
+
+			effectiveTotal := effectiveSearchTotal(searchMod.Pagination)
+			consumed := min(countOrganicItems(searchMod.Items), pageSize)
+			hasMore := len(searchMod.Items) > 0 && consumed > 0 && offset+consumed < effectiveTotal
 
 			return &shop.OffersResult{
 				Offers:  offers,
@@ -121,17 +197,14 @@ func validateOfferCondition(cond shop.OfferCondition) error {
 	}
 }
 
-func matchesOfferCondition(opts *searchItemOptions, filter shop.OfferCondition) bool {
-	used := opts != nil && opts.Used
-	switch filter {
-	case shop.ConditionAny:
-		return true
+func mapOfferConditionToSearchParam(cond shop.OfferCondition) string {
+	switch cond {
 	case shop.ConditionNew:
-		return !used
+		return "new"
 	case shop.ConditionUsedLikeNew, shop.ConditionUsedGood, shop.ConditionUsedFair, shop.ConditionRefurbished:
-		return used
+		return "used"
 	default:
-		return false
+		return ""
 	}
 }
 
@@ -152,7 +225,11 @@ func mapSearchItemCondition(opts *searchItemOptions) shop.OfferCondition {
 	}
 }
 
-func mapSearchItemToOffer(item searchItem, ref itemRef, jan string) (shop.Offer, bool) {
+func mapSearchItemToOffer(item searchItem, jan string) (shop.Offer, bool) {
+	if item.Price <= 0 {
+		return shop.Offer{}, false
+	}
+
 	shopID, itemID, ok := extractShopAndItemID(item)
 	if !ok {
 		return shop.Offer{}, false
@@ -171,21 +248,19 @@ func mapSearchItemToOffer(item searchItem, ref itemRef, jan string) (shop.Offer,
 	}
 
 	var shipping *shop.ShippingInfo
-	if item.Shipping != nil && (item.Shipping.Price != nil || strings.TrimSpace(item.Shipping.EstimateDeliveryDay) != "") {
+	if item.Shipping != nil {
 		var shipPrice *shop.Money
-		if item.Shipping.Price != nil {
+		if item.Shipping.Price != nil && *item.Shipping.Price >= 0 {
 			m := jpyMoney(*item.Shipping.Price)
 			shipPrice = &m
 		}
-		shipping = &shop.ShippingInfo{
-			Price:       shipPrice,
-			Description: strings.TrimSpace(item.Shipping.EstimateDeliveryDay),
+		desc := strings.TrimSpace(item.Shipping.EstimateDeliveryDay)
+		if shipPrice != nil || desc != "" {
+			shipping = &shop.ShippingInfo{
+				Price:       shipPrice,
+				Description: desc,
+			}
 		}
-	}
-
-	availability := shop.Availability{Status: shop.AvailabilityInStock}
-	if item.IsSoldOut {
-		availability.Status = shop.AvailabilityOutOfStock
 	}
 
 	itemURL := strings.TrimSpace(item.OriginalItemURL)
@@ -212,8 +287,7 @@ func mapSearchItemToOffer(item searchItem, ref itemRef, jan string) (shop.Offer,
 		Condition:    mapSearchItemCondition(item.ItemOptions),
 		Price:        jpyMoney(item.Price),
 		Shipping:     shipping,
-		Availability: availability,
-		IsBuyBox:     shopID == ref.ShopID && itemID == ref.ItemID,
+		Availability: mapSearchItemAvailability(item),
 		Attributes:   attrs,
 	}, true
 }
@@ -238,18 +312,15 @@ func primaryOfferFromItemScreen(ref itemRef, screen *itemScreenData, selected *i
 	yen, _ := variantPriceYen(selected, screen.Item.DisplayPrice)
 
 	var shipping *shop.ShippingInfo
-	var deliveryCaption string
-	if selected != nil {
-		deliveryCaption = strings.TrimSpace(selected.DeliveryCaption)
-	}
+	deliveryCaption := itemDeliveryCaption(selected, screen.Shipping)
 	if isItemFreeShipping(screen.Item, selected, screen.Shipping) {
 		m := jpyMoney(0)
 		shipping = &shop.ShippingInfo{
 			Price:       &m,
 			Description: deliveryCaption,
 		}
-	} else if selected != nil && selected.Shipping != nil {
-		m := jpyMoney(selected.Shipping.SingleItemShipping)
+	} else if fee, ok := itemShippingFeeYen(screen.Item, selected, screen.Shipping); ok {
+		m := jpyMoney(fee)
 		shipping = &shop.ShippingInfo{
 			Price:       &m,
 			Description: deliveryCaption,
@@ -280,7 +351,7 @@ func primaryOfferFromItemScreen(ref itemRef, screen *itemScreenData, selected *i
 		Condition:    shop.ConditionNew,
 		Price:        jpyMoney(yen),
 		Shipping:     shipping,
-		Availability: mapProductAvailability(screen.Item, selected),
+		Availability: mapProductAvailability(screen.Item, selected, screen.Shipping),
 		IsBuyBox:     true,
 		Attributes:   attrs,
 	}

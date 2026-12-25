@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -304,12 +305,10 @@ func TestSearchParamsFacetsAndMapping(t *testing.T) {
 		"priceMax":        float64(200000),
 		"review":          "4",
 		"category":        "564500",
-		"freeShipping":    "1",
+		"filters":         "free_shipping,super_deal",
 		"shopId":          "384677",
 		"shopCode":        "rakutenmobile-store",
 		"region":          "13",
-		"outOfStock":      "0",
-		"superDeal":       "1",
 		"condition":       "0",
 		"excludedKeyword": "ケース",
 		"tags":            "1021164",
@@ -317,6 +316,11 @@ func TestSearchParamsFacetsAndMapping(t *testing.T) {
 	for k, want := range wantParams {
 		if got := params[k]; !reflect.DeepEqual(got, want) {
 			t.Errorf("param %q = %#v, want %#v", k, got, want)
+		}
+	}
+	for _, forbidden := range []string{"freeShipping", "outOfStock", "superDeal"} {
+		if _, exists := params[forbidden]; exists {
+			t.Errorf("unexpected top-level boolean param %q in %#v", forbidden, params)
 		}
 	}
 
@@ -759,7 +763,7 @@ func TestVariantsMultiAxisAndSingleSKU(t *testing.T) {
 						"data": {
 							"itemId": 10000209,
 							"title": "Single SKU Item",
-							"isAvailableForSale": false,
+							"availability": 0,
 							"variants": [
 								{"skuId": "single-sku", "standardPrice": "2500", "quantity": 10}
 							]
@@ -780,7 +784,7 @@ func TestVariantsMultiAxisAndSingleSKU(t *testing.T) {
 			t.Errorf("Dimensions = %#v, want empty non-nil slice", vr.Dimensions)
 		}
 		if len(vr.Combinations) != 1 || vr.Combinations[0].Available {
-			t.Errorf("Combinations = %+v, want 1 unavailable combo when isAvailableForSale=false", vr.Combinations)
+			t.Errorf("Combinations = %+v, want 1 unavailable combo when availability=0", vr.Combinations)
 		}
 	})
 }
@@ -846,7 +850,7 @@ func TestReviewsMappingSortAndValidation(t *testing.T) {
 	star := 5
 	res, err := s.Reviews(context.Background(), "384677:10001910", &shop.ReviewsQuery{
 		Page:     1,
-		PageSize: 100, // clamped to 50
+		PageSize: 100, // clamped to 30
 		Sort:     shop.ReviewSortHelpful,
 		Rating:   &star,
 	})
@@ -861,7 +865,7 @@ func TestReviewsMappingSortAndValidation(t *testing.T) {
 		t.Fatalf("unexpected common.params: %#v", commonParams)
 	}
 	featParams := capturedReq["features"].(map[string]any)["reviewListInfo"].(map[string]any)["params"].(map[string]any)
-	if featParams["page"] != float64(1) || featParams["hits"] != float64(50) || featParams["imageFlag"] != float64(0) {
+	if featParams["page"] != float64(1) || featParams["hits"] != float64(30) || featParams["imageFlag"] != float64(0) {
 		t.Fatalf("unexpected reviewListInfo.params: %#v", featParams)
 	}
 
@@ -1101,4 +1105,737 @@ func TestOffersJANDiscoveryConditionFilterAndFallback(t *testing.T) {
 			t.Fatalf("expected primary shop fallback offer, got %+v", res.Offers)
 		}
 	})
+}
+
+func TestProductAndVariantsAvailabilityAndInventoryTypes(t *testing.T) {
+	t.Run("real guest availability=1 with isAvailableForSale=false and rCategoryId", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"itemInfo": {
+						"data": {
+							"title": "Real Guest Item",
+							"isAvailableForSale": false,
+							"availability": 1,
+							"inventoryType": 2,
+							"rCategoryId": "560202",
+							"variants": [
+								{"skuId": "sku-a", "standardPrice": "4980", "quantity": 12, "deliveryCaption": "翌日発送"}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		p, err := s.Product(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Product() error: %v", err)
+		}
+		if p.Availability.Status != shop.AvailabilityInStock || p.Availability.Message != "翌日発送" {
+			t.Errorf("Availability = %+v, want in_stock / 翌日発送", p.Availability)
+		}
+		if p.Attributes["categoryId"] != "560202" {
+			t.Errorf("Attributes[categoryId] = %#v, want 560202", p.Attributes["categoryId"])
+		}
+
+		vr, err := s.Variants(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Variants() error: %v", err)
+		}
+		if len(vr.Combinations) != 1 || !vr.Combinations[0].Available {
+			t.Errorf("Variants combinations = %+v, want Available=true", vr.Combinations)
+		}
+	})
+
+	t.Run("availability 0/2/3 override variant stock", func(t *testing.T) {
+		cases := []struct {
+			avail int
+			want  shop.AvailabilityStatus
+		}{
+			{0, shop.AvailabilityUnavailable},
+			{2, shop.AvailabilityOutOfStock},
+			{3, shop.AvailabilityOutOfStock},
+		}
+		for _, tc := range cases {
+			avail := tc.avail
+			s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "SUCCESS",
+					"body": map[string]any{
+						"itemInfo": map[string]any{
+							"data": map[string]any{
+								"title":         "Blocked Item",
+								"availability":  avail,
+								"inventoryType": 2,
+								"variants": []map[string]any{
+									{"skuId": "sku-1", "standardPrice": "1000", "quantity": 50},
+								},
+							},
+						},
+					},
+				})
+			})
+
+			p, err := s.Product(context.Background(), "100:200")
+			if err != nil {
+				t.Fatalf("avail=%d Product() error: %v", avail, err)
+			}
+			if p.Availability.Status != tc.want {
+				t.Errorf("avail=%d Product.Availability = %+v, want %q", avail, p.Availability, tc.want)
+			}
+
+			vr, err := s.Variants(context.Background(), "100:200")
+			if err != nil {
+				t.Fatalf("avail=%d Variants() error: %v", avail, err)
+			}
+			if len(vr.Combinations) != 1 || vr.Combinations[0].Available {
+				t.Errorf("avail=%d Variants combinations = %+v, want Available=false", avail, vr.Combinations)
+			}
+		}
+	})
+
+	t.Run("inventoryType=0 Unlimited with quantity=0 and nil quantity", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"itemInfo": {
+						"data": {
+							"title": "Unlimited Stock Item",
+							"isAvailableForSale": false,
+							"availability": 1,
+							"inventoryType": 0,
+							"variants": [
+								{"skuId": "sku-zero", "standardPrice": "1500", "quantity": 0, "backOrderFlag": false, "deliveryCaption": "通常発送"},
+								{"skuId": "sku-nil", "standardPrice": "1800", "backOrderFlag": false}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		p, err := s.Product(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Product() error: %v", err)
+		}
+		if p.Availability.Status != shop.AvailabilityInStock {
+			t.Errorf("Availability = %+v, want in_stock for inventoryType=0", p.Availability)
+		}
+		if p.Attributes["variantId"] != "sku-zero" {
+			t.Errorf("selected variantId = %#v, want sku-zero", p.Attributes["variantId"])
+		}
+
+		vr, err := s.Variants(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Variants() error: %v", err)
+		}
+		if len(vr.Combinations) != 2 || !vr.Combinations[0].Available || !vr.Combinations[1].Available {
+			t.Errorf("Combinations = %+v, want both Available=true", vr.Combinations)
+		}
+	})
+
+	t.Run("nil quantity treated as in-stock even when inventoryType!=0", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"itemInfo": {
+						"data": {
+							"title": "No Quantity Field Item",
+							"availability": 1,
+							"inventoryType": 2,
+							"variants": [
+								{"skuId": "sku-no-qty", "standardPrice": "NaN"},
+								{"skuId": "sku-inf", "standardPrice": "Inf"}
+							],
+							"displayPrice": {"standard": {"minimumPrice": 2200}}
+						}
+					}
+				}
+			}`))
+		})
+
+		p, err := s.Product(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Product() error: %v", err)
+		}
+		if p.Availability.Status != shop.AvailabilityInStock {
+			t.Errorf("Availability = %+v, want in_stock for nil quantity", p.Availability)
+		}
+		if p.Price == nil || *p.Price != jpyMoney(2200) {
+			t.Errorf("Price = %+v, want fallback 2200 JPY (ignoring NaN standardPrice)", p.Price)
+		}
+
+		pInf, err := s.Product(context.Background(), "100:200@sku-inf")
+		if err != nil {
+			t.Fatalf("Product(@sku-inf) error: %v", err)
+		}
+		if pInf.Price == nil || *pInf.Price != jpyMoney(2200) {
+			t.Errorf("pInf.Price = %+v, want fallback 2200 JPY (ignoring Inf standardPrice)", pInf.Price)
+		}
+	})
+}
+
+func TestShippingInfoAndSingleItemShippingFlag(t *testing.T) {
+	t.Run("singleItemShipping 0 and 1 are never treated as yen", func(t *testing.T) {
+		for _, flagVal := range []int{0, 1} {
+			s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "SUCCESS",
+					"body": map[string]any{
+						"itemInfo": map[string]any{
+							"data": map[string]any{
+								"title":        "Paid Shipping Item",
+								"availability": 1,
+								"variants": []map[string]any{
+									{
+										"skuId":           "sku-1",
+										"standardPrice":   "3000",
+										"quantity":        5,
+										"deliveryCaption": "3営業日以内に発送",
+										"shipping": map[string]any{
+											"postageIncluded":    false,
+											"singleItemShipping": flagVal,
+										},
+									},
+								},
+							},
+						},
+					},
+				})
+			})
+
+			res, err := s.Offers(context.Background(), "100:200", nil)
+			if err != nil {
+				t.Fatalf("flag=%d Offers() error: %v", flagVal, err)
+			}
+			if len(res.Offers) != 1 {
+				t.Fatalf("flag=%d len(Offers)=%d, want 1", flagVal, len(res.Offers))
+			}
+			ship := res.Offers[0].Shipping
+			if ship == nil || ship.Price != nil || ship.Description != "3営業日以内に発送" {
+				t.Errorf("flag=%d Shipping = %+v, want nil Price and preserved Description", flagVal, ship)
+			}
+		}
+	})
+
+	t.Run("variant fee and shippingInfo standard/base/first", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"shippingInfo": {
+						"data": {
+							"standard": {"postageIncluded": false, "fee": "770", "deliveryCaption": "2日以内に発送"}
+						}
+					},
+					"itemInfo": {
+						"data": {
+							"title": "ShippingInfo Fee Item",
+							"availability": 1,
+							"variants": [
+								{
+									"skuId": "sku-from-shipinfo",
+									"standardPrice": "5000",
+									"quantity": 3,
+									"shipping": {"postageIncluded": false, "singleItemShipping": 1}
+								},
+								{
+									"skuId": "sku-variant-fee",
+									"standardPrice": "5000",
+									"quantity": 3,
+									"shipping": {"postageIncluded": false, "singleItemShipping": 1, "fee": "1,100"}
+								}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		res1, err := s.Offers(context.Background(), "100:200@sku-from-shipinfo", nil)
+		if err != nil {
+			t.Fatalf("Offers(shipinfo) error: %v", err)
+		}
+		if res1.Offers[0].Shipping == nil || res1.Offers[0].Shipping.Price == nil ||
+			*res1.Offers[0].Shipping.Price != jpyMoney(770) ||
+			res1.Offers[0].Shipping.Description != "2日以内に発送" {
+			t.Errorf("Shipping from shippingInfo = %+v, want 770 JPY / 2日以内に発送", res1.Offers[0].Shipping)
+		}
+
+		res2, err := s.Offers(context.Background(), "100:200@sku-variant-fee", nil)
+		if err != nil {
+			t.Fatalf("Offers(variant fee) error: %v", err)
+		}
+		if res2.Offers[0].Shipping == nil || res2.Offers[0].Shipping.Price == nil ||
+			*res2.Offers[0].Shipping.Price != jpyMoney(1100) {
+			t.Errorf("Shipping from variant fee = %+v, want 1100 JPY", res2.Offers[0].Shipping)
+		}
+
+		// shippingInfo.base postageIncluded=true marks freeShipping=true on Product and 0 JPY on Offer.
+		sFree := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"shippingInfo": {
+						"data": {
+							"base": {"postageIncluded": true, "deliveryCaption": "送料無料でお届け"}
+						}
+					},
+					"itemInfo": {
+						"data": {
+							"title": "Base Free Shipping Item",
+							"availability": 1,
+							"variants": [
+								{"skuId": "sku-base", "standardPrice": "4000", "quantity": 2}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		p, err := sFree.Product(context.Background(), "100:200")
+		if err != nil {
+			t.Fatalf("Product() error: %v", err)
+		}
+		if p.Attributes["freeShipping"] != true || p.Availability.Message != "送料無料でお届け" {
+			t.Errorf("Product freeShipping=%v msg=%q", p.Attributes["freeShipping"], p.Availability.Message)
+		}
+		oRes, err := sFree.Offers(context.Background(), "100:200", nil)
+		if err != nil {
+			t.Fatalf("Offers() error: %v", err)
+		}
+		if oRes.Offers[0].Shipping == nil || oRes.Offers[0].Shipping.Price == nil ||
+			*oRes.Offers[0].Shipping.Price != jpyMoney(0) {
+			t.Errorf("Offers free shipping = %+v, want 0 JPY", oRes.Offers[0].Shipping)
+		}
+	})
+}
+
+func TestSearchFiltersPaginationResizableAndModuleErrors(t *testing.T) {
+	t.Run("comma-separated filters merge, deduplication, and deterministic order", func(t *testing.T) {
+		var gotParams map[string]any
+		s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotParams = req["features"].(map[string]any)["dynamicSearchInfo"].(map[string]any)["params"].(map[string]any)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"SUCCESS","body":{"dynamicSearchInfo":{"data":{"modules":[{"id":"ichiba_search","data":{"pagination":{"numFound":0},"items":[]}}]}}}}`))
+		})
+
+		_, err := s.Search(context.Background(), &shop.SearchQuery{
+			Query: "coffee",
+			Filters: map[string]string{
+				"filters":       "fs_fsl, free_shipping",
+				"free_shipping": "true",
+				"superDeal":     "1",
+				"out_of_stock":  "1",
+				"outOfStock":    "0",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Search() error: %v", err)
+		}
+		if gotParams["filters"] != "fs_fsl,free_shipping,out_of_stock,super_deal" {
+			t.Errorf("params[filters] = %#v, want fs_fsl,free_shipping,out_of_stock,super_deal", gotParams["filters"])
+		}
+
+		// When all boolean flags are 0/false and no caller filters, omit params["filters"].
+		_, err = s.Search(context.Background(), &shop.SearchQuery{
+			Query: "coffee",
+			Filters: map[string]string{
+				"free_shipping": "false",
+				"out_of_stock":  "0",
+				"super_deal":    "false",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Search(disabled flags) error: %v", err)
+		}
+		if _, exists := gotParams["filters"]; exists {
+			t.Errorf("expected params[filters] to be omitted when all flags disabled, got %#v", gotParams["filters"])
+		}
+	})
+
+	t.Run("resizableUrl placeholder, preorder, subset cap, facet dedup", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"dynamicSearchInfo": {
+						"data": {
+							"modules": [
+								{
+									"id": "ichiba_filters_recommended",
+									"type": "ichiba_filters",
+									"data": {
+										"title": "おすすめ",
+										"filters": [
+											{"id": "rec-brand", "title": "ブランド", "options": [{"param": "brand_tags", "title": "Rec Apple", "value": "9999"}]}
+										]
+									}
+								},
+								{
+									"id": "brand_filter",
+									"type": "brand_filter",
+									"data": {"brandName": "apple", "brandTags": ["1002851"]}
+								},
+								{
+									"id": "ichiba_filters_brand",
+									"type": "ichiba_filters",
+									"data": {
+										"title": "ブランド",
+										"filters": [
+											{"id": "brand-dup", "title": "ブランド", "options": [{"param": "brand_tags", "title": "Dup Apple", "value": "1002851"}]}
+										]
+									}
+								},
+								{
+									"id": "ichiba_search",
+									"type": "ichiba_search",
+									"data": {
+										"pagination": {"numFound": 5000, "subset": 2},
+										"items": [
+											{
+												"code": "10001",
+												"name": "Sponsored Item",
+												"price": 1000,
+												"url": "https://item.rakuten.co.jp/s/10001/",
+												"shop": {"id": 10},
+												"itemOptions": {"cpc": {"type": "rpp"}}
+											},
+											{
+												"code": "10002",
+												"name": "Preorder Item",
+												"price": 2000,
+												"url": "https://item.rakuten.co.jp/s/10002/",
+												"images": [{"resizableUrl": "https://thumbnail.image.rakuten.co.jp/item.jpg?_ex=${width}x${height}"}],
+												"shop": {"id": 10},
+												"itemOptions": {"preOrder": true}
+											},
+											{
+												"code": "bad-id",
+												"name": "Malformed Organic Item",
+												"price": 3000,
+												"shop": {"id": 10}
+											}
+										]
+									}
+								}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		res, err := s.Search(context.Background(), &shop.SearchQuery{Query: "test", Page: 1, PageSize: 2})
+		if err != nil {
+			t.Fatalf("Search() error: %v", err)
+		}
+		// effectiveTotal = min(5000, 2) = 2; organic items = 2 (preorder + malformed); 0+2 < 2 -> HasMore=false.
+		if res.HasMore {
+			t.Errorf("HasMore = true, want false when capped by pagination.subset=2")
+		}
+		if len(res.Products) != 2 {
+			t.Fatalf("len(Products) = %d, want 2", len(res.Products))
+		}
+		if res.Products[1].ImageURL != "https://thumbnail.image.rakuten.co.jp/item.jpg?_ex=400x400" {
+			t.Errorf("ImageURL = %q, want resolved 400x400 URL", res.Products[1].ImageURL)
+		}
+		if res.Products[1].Availability.Status != shop.AvailabilityPreorder {
+			t.Errorf("Availability = %+v, want preorder", res.Products[1].Availability)
+		}
+		if len(res.Filters) != 1 || res.Filters[0].Key != "brand_tags" || res.Filters[0].Options[0].Label != "apple" {
+			t.Errorf("Filters = %+v, want single deduplicated brand_filter facet", res.Filters)
+		}
+	})
+
+	t.Run("ichiba_search module error returns ErrStoreError", func(t *testing.T) {
+		s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status": "SUCCESS",
+				"body": {
+					"dynamicSearchInfo": {
+						"data": {
+							"modules": [
+								{"id": "ichiba_search", "error": {"code": 500, "message": "search backend failed"}}
+							]
+						}
+					}
+				}
+			}`))
+		})
+
+		_, err := s.Search(context.Background(), &shop.SearchQuery{Query: "test"})
+		assertShopErrorCode(t, err, shop.ErrStoreError)
+	})
+
+	t.Run("NaN/Inf MinRating and negative or overflow Page/PageSize", func(t *testing.T) {
+		s, err := New(t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		ctx := context.Background()
+
+		for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			v := bad
+			_, err := s.Search(ctx, &shop.SearchQuery{Query: "iphone", MinRating: &v})
+			assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		}
+		_, err = s.Search(ctx, &shop.SearchQuery{Query: "iphone", Page: -1})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		_, err = s.Search(ctx, &shop.SearchQuery{Query: "iphone", PageSize: -5})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		_, err = s.Search(ctx, &shop.SearchQuery{Query: "iphone", Page: 1001})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+	})
+}
+
+func TestOffersDedupBuyBoxConditionsAndHasMore(t *testing.T) {
+	t.Run("sponsored+organic dedup, single IsBuyBox, zero-price skip, preorder", func(t *testing.T) {
+		var capturedCond any
+		s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/mobile-bff/itemscreen/get/v16":
+				_, _ = w.Write([]byte(sampleItemScreenJSON))
+			case "/mobile-bff/dynamic/search/v1":
+				var req map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				params := req["features"].(map[string]any)["dynamicSearchInfo"].(map[string]any)["params"].(map[string]any)
+				capturedCond = params["condition"]
+				_, _ = w.Write([]byte(`{
+					"status": "SUCCESS",
+					"body": {
+						"dynamicSearchInfo": {
+							"data": {
+								"modules": [{
+									"id": "ichiba_search",
+									"data": {
+										"pagination": {"numFound": 10},
+										"items": [
+											{
+												"code": "10001910",
+												"name": "Sponsored duplicate",
+												"price": 133400,
+												"url": "https://ad.rakuten.co.jp/redirect",
+												"variantId": "r-sku00000003",
+												"shop": {"id": 384677, "name": "Sponsored Name", "urlCode": "rakutenmobile-store"},
+												"itemOptions": {"cpc": {"type": "rpp"}}
+											},
+											{
+												"code": "10001910",
+												"name": "Other variant same item",
+												"price": 133400,
+												"originalItemUrl": "https://item.rakuten.co.jp/rakutenmobile-store/iphone-17e/",
+												"variantId": "r-sku00000001",
+												"shop": {"id": 384677, "name": "楽天モバイル公式"},
+												"itemOptions": {"preOrder": true}
+											},
+											{
+												"code": "10001910",
+												"name": "Organic preferred entry",
+												"price": 133400,
+												"originalItemUrl": "https://item.rakuten.co.jp/rakutenmobile-store/iphone-17e/",
+												"variantId": "r-sku00000003",
+												"shop": {"id": 384677, "name": "Organic Name"},
+												"itemOptions": {}
+											},
+											{
+												"code": "99999999",
+												"name": "Zero price item",
+												"price": 0,
+												"shop": {"id": 555555, "name": "Freebie"}
+											}
+										]
+									}
+								}]
+							}
+						}
+					}
+				}`))
+			}
+		})
+
+		res, err := s.Offers(context.Background(), "384677:10001910", &shop.OffersQuery{Condition: shop.ConditionNew})
+		if err != nil {
+			t.Fatalf("Offers() error: %v", err)
+		}
+		if capturedCond != "new" {
+			t.Errorf("server condition param = %#v, want new", capturedCond)
+		}
+		if len(res.Offers) != 2 {
+			t.Fatalf("len(Offers) = %d, want 2 (deduped + zero-price skipped): %+v", len(res.Offers), res.Offers)
+		}
+		// Entry 0 was sponsored r-sku00000003, upgraded in-place to organic r-sku00000003.
+		if res.Offers[0].Seller.Name != "Organic Name" || !res.Offers[0].IsBuyBox {
+			t.Errorf("Offers[0] = %+v, want organic upgraded IsBuyBox=true", res.Offers[0])
+		}
+		// Entry 1 is same shop+item but different variant: must NOT also be IsBuyBox, and preorder maps cleanly.
+		if res.Offers[1].IsBuyBox || res.Offers[1].Availability.Status != shop.AvailabilityPreorder {
+			t.Errorf("Offers[1] = %+v, want IsBuyBox=false and preorder", res.Offers[1])
+		}
+	})
+
+	t.Run("strict condition filter and HasMore when page filtered to 0 offers", func(t *testing.T) {
+		var capturedCond any
+		s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/mobile-bff/itemscreen/get/v16":
+				_, _ = w.Write([]byte(sampleItemScreenJSON))
+			case "/mobile-bff/dynamic/search/v1":
+				var req map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				params := req["features"].(map[string]any)["dynamicSearchInfo"].(map[string]any)["params"].(map[string]any)
+				capturedCond = params["condition"]
+				_, _ = w.Write([]byte(`{
+					"status": "SUCCESS",
+					"body": {
+						"dynamicSearchInfo": {
+							"data": {
+								"modules": [{
+									"id": "ichiba_search",
+									"data": {
+										"pagination": {"numFound": 50},
+										"items": [
+											{
+												"code": "30007777",
+												"name": "Used Good Item",
+												"price": 98000,
+												"shop": {"id": 777222, "name": "中古ショップ"},
+												"itemOptions": {"used": true, "usedCondition": "中古品-良い"}
+											}
+										]
+									}
+								}]
+							}
+						}
+					}
+				}`))
+			}
+		})
+
+		res, err := s.Offers(context.Background(), "384677:10001910", &shop.OffersQuery{
+			Condition: shop.ConditionUsedFair,
+			Page:      1,
+			PageSize:  1,
+		})
+		if err != nil {
+			t.Fatalf("Offers(used_fair) error: %v", err)
+		}
+		if capturedCond != "used" {
+			t.Errorf("server condition param = %#v, want used", capturedCond)
+		}
+		if len(res.Offers) != 0 {
+			t.Errorf("len(Offers) = %d, want 0 (strictly filtered out used_good)", len(res.Offers))
+		}
+		if !res.HasMore {
+			t.Errorf("HasMore = false, want true based on upstream progress (0+1 < 50)")
+		}
+
+		// Validation checks on Offers page/pageSize.
+		_, err = s.Offers(context.Background(), "384677:10001910", &shop.OffersQuery{Page: -1})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		_, err = s.Offers(context.Background(), "384677:10001910", &shop.OffersQuery{PageSize: -1})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		_, err = s.Offers(context.Background(), "384677:10001910", &shop.OffersQuery{Page: 1001})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+	})
+}
+
+func TestReviewsLimitsCountFallbackAndEvaluationClamping(t *testing.T) {
+	s, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	ctx := context.Background()
+
+	_, err = s.Reviews(ctx, "384677:10001910", &shop.ReviewsQuery{Page: 101})
+	assertShopErrorCode(t, err, shop.ErrInvalidInput)
+	_, err = s.Reviews(ctx, "384677:10001910", &shop.ReviewsQuery{Page: -1})
+	assertShopErrorCode(t, err, shop.ErrInvalidInput)
+	_, err = s.Reviews(ctx, "384677:10001910", &shop.ReviewsQuery{PageSize: -1})
+	assertShopErrorCode(t, err, shop.ErrInvalidInput)
+
+	// Empty page must not report HasMore=true even if pageCount > page, and Count falls back to evalTotal.
+	sEmptyPage := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"status": "SUCCESS",
+			"body": {
+				"reviewListInfo": {
+					"data": {
+						"summary": {
+							"total": 0,
+							"pageCount": 5,
+							"evaluationTotals": [
+								{"evaluationNumber": 5, "count": 4},
+								{"evaluationNumber": 4, "count": 1}
+							]
+						},
+						"reviews": []
+					}
+				}
+			}
+		}`))
+	})
+	resEmpty, err := sEmptyPage.Reviews(ctx, "384677:10001910", &shop.ReviewsQuery{Page: 2})
+	if err != nil {
+		t.Fatalf("Reviews(empty page) error: %v", err)
+	}
+	if resEmpty.HasMore {
+		t.Errorf("HasMore = true on empty page, want false")
+	}
+	if resEmpty.Rating.Count != 5 {
+		t.Errorf("Rating.Count = %d, want fallback evalTotal=5", resEmpty.Rating.Count)
+	}
+
+	// PageCount == 0 falls back to Total, and evaluation values clamp/guard NaN/Inf.
+	sFallback := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"status": "SUCCESS",
+			"body": {
+				"reviewListInfo": {
+					"data": {
+						"summary": {"total": 10, "pageCount": 0},
+						"reviews": [
+							{"body": "nan", "userEvaluation": "NaN"},
+							{"body": "inf", "userEvaluation": "Inf"},
+							{"body": "high", "userEvaluation": "9"},
+							{"body": "neg", "userEvaluation": "-3"}
+						]
+					}
+				}
+			}
+		}`))
+	})
+	resFallback, err := sFallback.Reviews(ctx, "384677:10001910", &shop.ReviewsQuery{Page: 1, PageSize: 4})
+	if err != nil {
+		t.Fatalf("Reviews(fallback) error: %v", err)
+	}
+	if !resFallback.HasMore {
+		t.Errorf("HasMore = false, want true when PageCount==0 and 4 < 10")
+	}
+	wantRatings := []int{0, 0, 5, 0}
+	for i, want := range wantRatings {
+		if got := resFallback.Reviews[i].Rating; got != want {
+			t.Errorf("Reviews[%d].Rating = %d, want %d", i, got, want)
+		}
+	}
 }

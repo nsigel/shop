@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,6 +18,7 @@ const (
 	dynamicSearchConfig     = "ichiba_search_android"
 	defaultSearchPageSize   = 30
 	maxSearchPageSize       = 60
+	maxSearchPage           = 1000
 )
 
 type dynamicSearchResponse struct {
@@ -23,28 +26,27 @@ type dynamicSearchResponse struct {
 }
 
 type dynamicSearchModule struct {
-	ID   string          `json:"id"`
-	Type string          `json:"type"`
-	Data json.RawMessage `json:"data"`
+	ID    string          `json:"id"`
+	Type  string          `json:"type"`
+	Data  json.RawMessage `json:"data"`
+	Error json.RawMessage `json:"error,omitempty"`
 }
 
 type ichibaSearchModuleData struct {
 	Pagination *searchPagination `json:"pagination"`
 	Items      []searchItem      `json:"items"`
+	Error      json.RawMessage   `json:"error,omitempty"`
 }
 
 type searchPagination struct {
 	NumFound int `json:"numFound"`
-	Start    int `json:"start"`
-	PageSize int `json:"pageSize"`
+	Subset   int `json:"subset"`
 }
 
 type searchItem struct {
 	Code            string             `json:"code"`
 	Name            string             `json:"name"`
-	Subtitle        string             `json:"subtitle"`
 	Price           int64              `json:"price"`
-	HasPriceRange   bool               `json:"hasPriceRange"`
 	OriginalItemURL string             `json:"originalItemUrl"`
 	URL             string             `json:"url"`
 	ProductURL      string             `json:"productUrl"`
@@ -63,13 +65,11 @@ type searchItem struct {
 type searchImage struct {
 	URL          string `json:"url"`
 	ResizableURL string `json:"resizableUrl"`
-	Title        string `json:"title"`
 }
 
 type searchReview struct {
 	Score      float64 `json:"score"`
 	NumReviews int     `json:"numReviews"`
-	URL        string  `json:"url"`
 }
 
 type searchPoint struct {
@@ -79,7 +79,6 @@ type searchPoint struct {
 type searchShipping struct {
 	Price               *int64 `json:"price"`
 	EstimateDeliveryDay string `json:"estimateDeliveryDay"`
-	RSL                 bool   `json:"rsl"`
 }
 
 type searchShop struct {
@@ -113,7 +112,6 @@ type genreTreeNode struct {
 type brandFilterModuleData struct {
 	BrandName string            `json:"brandName"`
 	BrandTags []string          `json:"brandTags"`
-	BrandID   string            `json:"brandId"`
 	Labels    map[string]string `json:"labels"`
 }
 
@@ -129,10 +127,9 @@ type ichibaFilterGroup struct {
 }
 
 type ichibaFilterOption struct {
-	Param    string `json:"param"`
-	Title    string `json:"title"`
-	Value    string `json:"value"`
-	Selected bool   `json:"selected"`
+	Param string `json:"param"`
+	Title string `json:"title"`
+	Value string `json:"value"`
 }
 
 // Search performs a product search on Rakuten Ichiba using the guest mobile BFF.
@@ -159,8 +156,17 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 	if query.MinPrice != nil && query.MaxPrice != nil && *query.MinPrice > *query.MaxPrice {
 		return nil, shop.Errorf(shop.ErrInvalidInput, "minPrice cannot exceed maxPrice")
 	}
-	if query.MinRating != nil && (*query.MinRating < 0 || *query.MinRating > 5) {
+	if query.MinRating != nil && (math.IsNaN(*query.MinRating) || math.IsInf(*query.MinRating, 0) || *query.MinRating < 0 || *query.MinRating > 5) {
 		return nil, shop.Errorf(shop.ErrInvalidInput, "minRating must be between 0 and 5")
+	}
+	if query.Page < 0 {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "page must be non-negative")
+	}
+	if query.Page > maxSearchPage {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "page must not exceed %d", maxSearchPage)
+	}
+	if query.PageSize < 0 {
+		return nil, shop.Errorf(shop.ErrInvalidInput, "pageSize must be non-negative")
 	}
 
 	sortParam, err := mapSearchSort(query.Sort)
@@ -169,7 +175,7 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 	}
 
 	page := query.Page
-	if page <= 0 {
+	if page == 0 {
 		page = 1
 	}
 	pageSize := clampPageSize(query.PageSize, defaultSearchPageSize, maxSearchPageSize)
@@ -205,21 +211,23 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 		return nil, err
 	}
 
-	searchMod, facets := extractSearchModules(resp.Modules)
+	searchMod, facets, err := extractSearchModules(resp.Modules)
+	if err != nil {
+		return nil, err
+	}
 
 	var rawItems []searchItem
 	var numFound int
+	var effectiveTotal int
 	if searchMod != nil {
 		rawItems = searchMod.Items
 		if searchMod.Pagination != nil {
 			numFound = searchMod.Pagination.NumFound
 		}
+		effectiveTotal = effectiveSearchTotal(searchMod.Pagination)
 	}
 
-	limit := len(rawItems)
-	if limit > pageSize {
-		limit = pageSize
-	}
+	limit := min(len(rawItems), pageSize)
 
 	products := make([]shop.ProductSummary, 0, limit)
 	for _, item := range rawItems {
@@ -234,10 +242,11 @@ func (s *Store) Search(ctx context.Context, query *shop.SearchQuery) (*shop.Sear
 	}
 
 	count := numFound
-	if count == 0 && len(products) > 0 {
+	if count <= 0 && len(products) > 0 {
 		count = len(products)
 	}
-	hasMore := len(products) > 0 && offset+len(products) < numFound
+	consumed := min(countOrganicItems(rawItems), pageSize)
+	hasMore := consumed > 0 && offset+consumed < effectiveTotal
 
 	return &shop.SearchResult{
 		Products: products,
@@ -293,14 +302,40 @@ func hasShopFilter(filters map[string]string) bool {
 }
 
 func applySearchFilters(params map[string]any, filters map[string]string) {
-	for rawKey, rawVal := range filters {
-		val := strings.TrimSpace(rawVal)
+	if len(filters) == 0 {
+		return
+	}
+
+	keys := make([]string, 0, len(filters))
+	for k := range filters {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var filterTokens []string
+	seenTokens := make(map[string]struct{})
+	addFilterToken := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		if _, exists := seenTokens[tok]; exists {
+			return
+		}
+		seenTokens[tok] = struct{}{}
+		filterTokens = append(filterTokens, tok)
+	}
+
+	for _, rawKey := range keys {
+		val := strings.TrimSpace(filters[rawKey])
 		if val == "" {
 			continue
 		}
 		switch rawKey {
 		case "free_shipping", "freeShipping":
-			params["freeShipping"] = normalizeBoolParam(val)
+			if isBoolFilterEnabled(val) {
+				addFilterToken("free_shipping")
+			}
 		case "shop_id", "shopId":
 			params["shopId"] = val
 		case "shop_code", "shopCode":
@@ -308,9 +343,13 @@ func applySearchFilters(params map[string]any, filters map[string]string) {
 		case "region":
 			params["region"] = val
 		case "out_of_stock", "outOfStock":
-			params["outOfStock"] = normalizeBoolParam(val)
+			if isBoolFilterEnabled(val) {
+				addFilterToken("out_of_stock")
+			}
 		case "super_deal", "superDeal":
-			params["superDeal"] = normalizeBoolParam(val)
+			if isBoolFilterEnabled(val) {
+				addFilterToken("super_deal")
+			}
 		case "condition":
 			params["condition"] = val
 		case "excluded_keyword", "excludedKeyword":
@@ -320,20 +359,47 @@ func applySearchFilters(params map[string]any, filters map[string]string) {
 		case "brand_tags", "brandTags":
 			params["brandTags"] = val
 		case "filters":
-			params["filters"] = val
+			for _, part := range strings.Split(val, ",") {
+				addFilterToken(part)
+			}
 		}
+	}
+
+	if len(filterTokens) > 0 {
+		params["filters"] = strings.Join(filterTokens, ",")
 	}
 }
 
-func normalizeBoolParam(v string) string {
-	switch strings.ToLower(v) {
-	case "true":
-		return "1"
-	case "false":
-		return "0"
+func isBoolFilterEnabled(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true":
+		return true
 	default:
-		return v
+		return false
 	}
+}
+
+func effectiveSearchTotal(p *searchPagination) int {
+	if p == nil || p.NumFound <= 0 {
+		return 0
+	}
+	total := p.NumFound
+	if p.Subset > 0 && p.Subset < total {
+		total = p.Subset
+	}
+
+	return total
+}
+
+func countOrganicItems(items []searchItem) int {
+	n := 0
+	for _, item := range items {
+		if !isSearchItemSponsored(item.ItemOptions) {
+			n++
+		}
+	}
+
+	return n
 }
 
 func clampPageSize(requested, def, max int) int {
@@ -347,11 +413,72 @@ func clampPageSize(requested, def, max int) int {
 	return requested
 }
 
-func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleData, []shop.SearchFilter) {
+func searchModuleErrorMessage(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 ||
+		bytes.Equal(trimmed, []byte("null")) ||
+		bytes.Equal(trimmed, []byte(`""`)) ||
+		bytes.Equal(trimmed, []byte("{}")) ||
+		bytes.Equal(trimmed, []byte("false")) {
+		return "", false
+	}
+
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", false
+		}
+
+		return s, true
+	}
+
+	var obj struct {
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		msg := strings.TrimSpace(obj.Message)
+		if detail := strings.TrimSpace(obj.Detail); detail != "" {
+			if msg != "" {
+				msg += ": " + detail
+			} else {
+				msg = detail
+			}
+		}
+		if msg != "" {
+			return msg, true
+		}
+	}
+
+	return truncateBody(trimmed), true
+}
+
+func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleData, []shop.SearchFilter, error) {
 	var searchMod *ichibaSearchModuleData
 	var facets []shop.SearchFilter
+	seenFacetKeys := make(map[string]struct{})
+	addFacet := func(f shop.SearchFilter) {
+		if f.Key == "" || len(f.Options) == 0 {
+			return
+		}
+		if _, dup := seenFacetKeys[f.Key]; dup {
+			return
+		}
+		seenFacetKeys[f.Key] = struct{}{}
+		facets = append(facets, f)
+	}
 
 	for _, mod := range modules {
+		if mod.ID == "ichiba_search" {
+			if msg, hasErr := searchModuleErrorMessage(mod.Error); hasErr {
+				return nil, nil, shop.Errorf(shop.ErrStoreError, "rakuten search module error: %s", msg)
+			}
+		}
+		if mod.ID == "ichiba_filters_recommended" {
+			continue
+		}
+
 		trimmed := bytes.TrimSpace(mod.Data)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			continue
@@ -361,6 +488,9 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 		case mod.ID == "ichiba_search":
 			var data ichibaSearchModuleData
 			if err := json.Unmarshal(trimmed, &data); err == nil {
+				if msg, hasErr := searchModuleErrorMessage(data.Error); hasErr {
+					return nil, nil, shop.Errorf(shop.ErrStoreError, "rakuten search module error: %s", msg)
+				}
 				searchMod = &data
 			}
 
@@ -378,13 +508,11 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 						Count: child.Count,
 					})
 				}
-				if len(opts) > 0 {
-					facets = append(facets, shop.SearchFilter{
-						Name:    "Category",
-						Key:     "category",
-						Options: opts,
-					})
-				}
+				addFacet(shop.SearchFilter{
+					Name:    "Category",
+					Key:     "category",
+					Options: opts,
+				})
 			}
 
 		case mod.ID == "brand_filter" || mod.Type == "brand_filter":
@@ -398,7 +526,7 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 				if label == "" {
 					label = name
 				}
-				facets = append(facets, shop.SearchFilter{
+				addFacet(shop.SearchFilter{
 					Name: name,
 					Key:  "brand_tags",
 					Options: []shop.SearchFilterOption{
@@ -445,7 +573,7 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 				if name == "" {
 					name = key
 				}
-				facets = append(facets, shop.SearchFilter{
+				addFacet(shop.SearchFilter{
 					Name:    name,
 					Key:     key,
 					Options: opts,
@@ -454,7 +582,7 @@ func extractSearchModules(modules []dynamicSearchModule) (*ichibaSearchModuleDat
 		}
 	}
 
-	return searchMod, facets
+	return searchMod, facets, nil
 }
 
 func extractShopAndItemID(item searchItem) (shopID, itemID int64, ok bool) {
@@ -485,10 +613,14 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 	}
 
 	var imageURL string
-	if len(item.Images) > 0 {
-		imageURL = strings.TrimSpace(item.Images[0].URL)
-		if imageURL == "" {
-			imageURL = strings.TrimSpace(item.Images[0].ResizableURL)
+	for _, img := range item.Images {
+		if u := strings.TrimSpace(img.URL); u != "" {
+			imageURL = u
+			break
+		}
+		if u := resolveResizableImageURL(img.ResizableURL); u != "" {
+			imageURL = u
+			break
 		}
 	}
 
@@ -506,10 +638,7 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 		}
 	}
 
-	availability := shop.Availability{Status: shop.AvailabilityInStock}
-	if item.IsSoldOut {
-		availability.Status = shop.AvailabilityOutOfStock
-	}
+	availability := mapSearchItemAvailability(item)
 
 	sponsored := isSearchItemSponsored(item.ItemOptions)
 	var badge string
@@ -556,6 +685,29 @@ func mapSearchItemToSummary(item searchItem) (shop.ProductSummary, bool) {
 		Badge:        badge,
 		Attributes:   attrs,
 	}, true
+}
+
+func resolveResizableImageURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	u = strings.ReplaceAll(u, "${width}x${height}", "400x400")
+	u = strings.ReplaceAll(u, "${width}", "400")
+	u = strings.ReplaceAll(u, "${height}", "400")
+
+	return u
+}
+
+func mapSearchItemAvailability(item searchItem) shop.Availability {
+	if item.IsSoldOut {
+		return shop.Availability{Status: shop.AvailabilityOutOfStock}
+	}
+	if item.ItemOptions != nil && item.ItemOptions.PreOrder {
+		return shop.Availability{Status: shop.AvailabilityPreorder}
+	}
+
+	return shop.Availability{Status: shop.AvailabilityInStock}
 }
 
 func isSearchItemSponsored(opts *searchItemOptions) bool {

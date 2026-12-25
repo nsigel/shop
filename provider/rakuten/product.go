@@ -19,17 +19,13 @@ type itemScreenData struct {
 }
 
 type itemInfoData struct {
-	ItemID             int64                 `json:"itemId"`
 	ItemCode           string                `json:"itemCode"`
-	ItemNumber         string                `json:"itemNumber"`
 	ManageNumber       string                `json:"manageNumber"`
 	Title              string                `json:"title"`
-	TagLine            string                `json:"tagLine"`
 	ItemURL            string                `json:"itemUrl"`
 	ProductDescription string                `json:"productDescription"`
 	SalesDescription   string                `json:"salesDescription"`
-	IsAvailableForSale bool                  `json:"isAvailableForSale"`
-	Availability       int                   `json:"availability"`
+	Availability       *int                  `json:"availability,omitempty"`
 	InventoryType      int                   `json:"inventoryType"`
 	RCategoryID        string                `json:"rCategoryId"`
 	Images             []string              `json:"images"`
@@ -47,7 +43,6 @@ type itemDisplayPrice struct {
 
 type itemPriceRange struct {
 	MinimumPrice *float64 `json:"minimumPrice,omitempty"`
-	MaximumPrice *float64 `json:"maximumPrice,omitempty"`
 }
 
 type itemDisplayPoint struct {
@@ -56,11 +51,9 @@ type itemDisplayPoint struct {
 
 type itemPointRange struct {
 	MinimumPointsCalculation *itemPointCalc `json:"minimumPointsCalculation,omitempty"`
-	MaximumPointsCalculation *itemPointCalc `json:"maximumPointsCalculation,omitempty"`
 }
 
 type itemPointCalc struct {
-	Rate  float64 `json:"rate"`
 	Value float64 `json:"value"`
 }
 
@@ -69,7 +62,8 @@ type itemDefaultShipping struct {
 }
 
 type itemShippingSummary struct {
-	IsFreeShipping bool `json:"isFreeShipping"`
+	IsFreeShipping bool   `json:"isFreeShipping"`
+	Fee            string `json:"fee,omitempty"`
 }
 
 type itemReviewSummary struct {
@@ -90,10 +84,9 @@ type itemVariantSelectorValue struct {
 
 type itemVariant struct {
 	SkuID                    string                   `json:"skuId"`
-	MerchantDefinedSkuID     string                   `json:"merchantDefinedSkuId"`
 	StandardPrice            string                   `json:"standardPrice"`
 	TaxIncludedStandardPrice *float64                 `json:"taxIncludedStandardPrice,omitempty"`
-	Quantity                 int                      `json:"quantity"`
+	Quantity                 *int                     `json:"quantity,omitempty"`
 	BackOrderFlag            bool                     `json:"backOrderFlag"`
 	Images                   []string                 `json:"images"`
 	SelectorValues           []itemVariantSelectorVal `json:"selectorValues"`
@@ -113,29 +106,36 @@ type itemArticleNumber struct {
 }
 
 type itemAttribute struct {
-	ID     int      `json:"id"`
 	Name   string   `json:"name"`
 	Values []string `json:"values"`
 	Unit   string   `json:"unit,omitempty"`
 }
 
+// itemVariantShipping models the variant-level shipping block from
+// itemscreen/get/v16. Note: singleItemShipping is a 0/1 flag (not a yen price)
+// and is intentionally ignored.
 type itemVariantShipping struct {
-	PostageIncluded    bool  `json:"postageIncluded"`
-	SingleItemShipping int64 `json:"singleItemShipping"`
+	PostageIncluded *bool  `json:"postageIncluded,omitempty"`
+	Fee             string `json:"fee,omitempty"`
 }
 
 type shopInfoData struct {
 	ShopID   int64  `json:"shopId"`
-	ShopCode string `json:"shopCode"`
 	ShopName string `json:"shopName"`
 	ShopURL  string `json:"shopURL"`
 	Is39Shop bool   `json:"is39Shop"`
-	Status   int    `json:"status"`
 }
 
 type shippingInfoData struct {
-	IsFreeShipping *bool  `json:"isFreeShipping,omitempty"`
-	ShippingFee    *int64 `json:"shippingFee,omitempty"`
+	Standard *shippingInfoEntry `json:"standard,omitempty"`
+	Base     *shippingInfoEntry `json:"base,omitempty"`
+	First    *shippingInfoEntry `json:"first,omitempty"`
+}
+
+type shippingInfoEntry struct {
+	PostageIncluded *bool  `json:"postageIncluded,omitempty"`
+	Fee             string `json:"fee,omitempty"`
+	DeliveryCaption string `json:"deliveryCaption,omitempty"`
 }
 
 func (s *Store) fetchItemScreen(ctx context.Context, ref itemRef) (*itemScreenData, error) {
@@ -193,7 +193,7 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 	}
 
 	item := screen.Item
-	selected, err := selectItemVariant(item.Variants, ref.VariantID)
+	selected, err := selectItemVariant(item, ref.VariantID)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +259,9 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 	if item.ManageNumber != "" {
 		attrs["manageNumber"] = item.ManageNumber
 	}
+	if catID := strings.TrimSpace(item.RCategoryID); catID != "" {
+		attrs["categoryId"] = catID
+	}
 	if selected != nil && selected.SkuID != "" {
 		attrs["variantId"] = selected.SkuID
 	}
@@ -281,7 +284,7 @@ func (s *Store) Product(ctx context.Context, productID string) (*shop.Product, e
 		Images:       images,
 		Price:        price,
 		Rating:       rating,
-		Availability: mapProductAvailability(item, selected),
+		Availability: mapProductAvailability(item, selected, screen.Shipping),
 		Seller:       seller,
 		Specs:        specs,
 		VariantInfo:  variantInfo,
@@ -311,7 +314,7 @@ func (s *Store) Variants(ctx context.Context, productID string) (*shop.VariantsR
 		combo := shop.VariantCombo{
 			Values:    lookup.mapValues(v.SelectorValues),
 			ProductID: formatItemID(ref.ShopID, ref.ItemID, v.SkuID),
-			Available: variantIsAvailable(item.IsAvailableForSale, v),
+			Available: variantIsAvailable(item, v),
 		}
 		if yen, ok := variantPriceYen(v, item.DisplayPrice); ok {
 			m := jpyMoney(yen)
@@ -335,7 +338,7 @@ func (s *Store) Variants(ctx context.Context, productID string) (*shop.VariantsR
 				if !variantHasSelectorValue(v, sel.Key, sv.Value) {
 					continue
 				}
-				vAvail := variantIsAvailable(item.IsAvailableForSale, v)
+				vAvail := variantIsAvailable(item, v)
 				vProdID := formatItemID(ref.ShopID, ref.ItemID, v.SkuID)
 				vImg := firstNonEmpty(v.Images)
 
@@ -380,7 +383,30 @@ func (s *Store) Variants(ctx context.Context, productID string) (*shop.VariantsR
 	}, nil
 }
 
-func selectItemVariant(variants []itemVariant, variantID string) (*itemVariant, error) {
+func itemAvailabilityBlock(item itemInfoData) (shop.AvailabilityStatus, bool) {
+	if item.Availability == nil {
+		return "", false
+	}
+	switch *item.Availability {
+	case 0:
+		return shop.AvailabilityUnavailable, true
+	case 2, 3:
+		return shop.AvailabilityOutOfStock, true
+	default:
+		return "", false
+	}
+}
+
+func variantInStock(inventoryType int, v *itemVariant) bool {
+	if v == nil {
+		return false
+	}
+
+	return inventoryType == 0 || v.Quantity == nil || *v.Quantity > 0
+}
+
+func selectItemVariant(item itemInfoData, variantID string) (*itemVariant, error) {
+	variants := item.Variants
 	if variantID != "" {
 		for i := range variants {
 			if variants[i].SkuID == variantID {
@@ -396,7 +422,7 @@ func selectItemVariant(variants []itemVariant, variantID string) (*itemVariant, 
 	}
 
 	for i := range variants {
-		if variants[i].Quantity > 0 || variants[i].BackOrderFlag {
+		if variantInStock(item.InventoryType, &variants[i]) || variants[i].BackOrderFlag {
 			return &variants[i], nil
 		}
 	}
@@ -404,29 +430,28 @@ func selectItemVariant(variants []itemVariant, variantID string) (*itemVariant, 
 	return &variants[0], nil
 }
 
-func variantIsAvailable(itemAvailable bool, v *itemVariant) bool {
-	if !itemAvailable || v == nil {
+func variantIsAvailable(item itemInfoData, v *itemVariant) bool {
+	if _, blocked := itemAvailabilityBlock(item); blocked || v == nil {
 		return false
 	}
 
-	return v.Quantity > 0 || v.BackOrderFlag
+	return variantInStock(item.InventoryType, v) || v.BackOrderFlag
 }
 
-func mapProductAvailability(item itemInfoData, selected *itemVariant) shop.Availability {
-	if !item.IsAvailableForSale {
-		if selected != nil && selected.Quantity <= 0 && !selected.BackOrderFlag {
-			return shop.Availability{Status: shop.AvailabilityOutOfStock}
-		}
-
-		return shop.Availability{Status: shop.AvailabilityUnavailable}
+func mapProductAvailability(item itemInfoData, selected *itemVariant, ship *shippingInfoData) shop.Availability {
+	if status, blocked := itemAvailabilityBlock(item); blocked {
+		return shop.Availability{Status: status}
 	}
 
+	caption := itemDeliveryCaption(selected, ship)
 	if selected == nil {
-		return shop.Availability{Status: shop.AvailabilityInStock}
+		return shop.Availability{
+			Status:  shop.AvailabilityInStock,
+			Message: caption,
+		}
 	}
 
-	caption := strings.TrimSpace(selected.DeliveryCaption)
-	if selected.Quantity > 0 {
+	if variantInStock(item.InventoryType, selected) {
 		return shop.Availability{
 			Status:  shop.AvailabilityInStock,
 			Message: caption,
@@ -442,18 +467,33 @@ func mapProductAvailability(item itemInfoData, selected *itemVariant) shop.Avail
 	return shop.Availability{Status: shop.AvailabilityOutOfStock}
 }
 
+func isValidPositiveFloat(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < 9e18
+}
+
+func parseStandardPrice(raw string) (int64, bool) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), ",", "")
+	if s == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || !isValidPositiveFloat(f) {
+		return 0, false
+	}
+
+	return int64(math.Round(f)), true
+}
+
 func variantPriceYen(v *itemVariant, display *itemDisplayPrice) (int64, bool) {
 	if v != nil {
-		if v.TaxIncludedStandardPrice != nil && *v.TaxIncludedStandardPrice > 0 {
+		if v.TaxIncludedStandardPrice != nil && isValidPositiveFloat(*v.TaxIncludedStandardPrice) {
 			return int64(math.Round(*v.TaxIncludedStandardPrice)), true
 		}
-		if s := strings.ReplaceAll(strings.TrimSpace(v.StandardPrice), ",", ""); s != "" {
-			if f, err := strconv.ParseFloat(s, 64); err == nil && f > 0 {
-				return int64(math.Round(f)), true
-			}
+		if yen, ok := parseStandardPrice(v.StandardPrice); ok {
+			return yen, true
 		}
 	}
-	if display != nil && display.Standard != nil && display.Standard.MinimumPrice != nil && *display.Standard.MinimumPrice > 0 {
+	if display != nil && display.Standard != nil && display.Standard.MinimumPrice != nil && isValidPositiveFloat(*display.Standard.MinimumPrice) {
 		return int64(math.Round(*display.Standard.MinimumPrice)), true
 	}
 
@@ -464,25 +504,81 @@ func itemPoints(dp *itemDisplayPoint) int64 {
 	if dp == nil || dp.Standard == nil || dp.Standard.MinimumPointsCalculation == nil {
 		return 0
 	}
-	if dp.Standard.MinimumPointsCalculation.Value <= 0 {
+	val := dp.Standard.MinimumPointsCalculation.Value
+	if !isValidPositiveFloat(val) {
 		return 0
 	}
 
-	return int64(math.Round(dp.Standard.MinimumPointsCalculation.Value))
+	return int64(math.Round(val))
+}
+
+func shippingInfoEntries(ship *shippingInfoData) []*shippingInfoEntry {
+	if ship == nil {
+		return nil
+	}
+
+	return []*shippingInfoEntry{ship.Standard, ship.Base, ship.First}
 }
 
 func isItemFreeShipping(item itemInfoData, selected *itemVariant, ship *shippingInfoData) bool {
-	if selected != nil && selected.Shipping != nil && selected.Shipping.PostageIncluded {
+	if selected != nil && selected.Shipping != nil && selected.Shipping.PostageIncluded != nil && *selected.Shipping.PostageIncluded {
 		return true
 	}
 	if item.DefaultShipping != nil && item.DefaultShipping.Standard != nil && item.DefaultShipping.Standard.IsFreeShipping {
 		return true
 	}
-	if ship != nil && ship.IsFreeShipping != nil && *ship.IsFreeShipping {
-		return true
+	for _, entry := range shippingInfoEntries(ship) {
+		if entry != nil && entry.PostageIncluded != nil && *entry.PostageIncluded {
+			return true
+		}
 	}
 
 	return false
+}
+
+func parsePositiveJPY(raw string) (int64, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), ",", "")
+
+	return parsePositiveInt64(cleaned)
+}
+
+func itemShippingFeeYen(item itemInfoData, selected *itemVariant, ship *shippingInfoData) (int64, bool) {
+	if selected != nil && selected.Shipping != nil {
+		if fee, ok := parsePositiveJPY(selected.Shipping.Fee); ok {
+			return fee, true
+		}
+	}
+	for _, entry := range shippingInfoEntries(ship) {
+		if entry != nil {
+			if fee, ok := parsePositiveJPY(entry.Fee); ok {
+				return fee, true
+			}
+		}
+	}
+	if item.DefaultShipping != nil && item.DefaultShipping.Standard != nil {
+		if fee, ok := parsePositiveJPY(item.DefaultShipping.Standard.Fee); ok {
+			return fee, true
+		}
+	}
+
+	return 0, false
+}
+
+func itemDeliveryCaption(selected *itemVariant, ship *shippingInfoData) string {
+	if selected != nil {
+		if caption := strings.TrimSpace(selected.DeliveryCaption); caption != "" {
+			return caption
+		}
+	}
+	for _, entry := range shippingInfoEntries(ship) {
+		if entry != nil {
+			if caption := strings.TrimSpace(entry.DeliveryCaption); caption != "" {
+				return caption
+			}
+		}
+	}
+
+	return ""
 }
 
 func variantJAN(v *itemVariant) string {
