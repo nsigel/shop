@@ -182,10 +182,24 @@ func (s *Store) Logout(ctx context.Context) error {
 		s.mu.Unlock()
 		return shop.Errorf(shop.ErrInternal, "delete auth: %v", err)
 	}
+	var purgeErr error
+	keys, listErr := config.ListStates(s.configDir, s.handle, nsCheckouts)
+	if listErr != nil {
+		purgeErr = listErr
+	} else {
+		for _, key := range keys {
+			if delErr := config.DeleteState(s.configDir, s.handle, nsCheckouts, key); delErr != nil && purgeErr == nil {
+				purgeErr = delErr
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	if refreshToken != "" {
 		s.revokeTokenBestEffort(ctx, refreshToken)
+	}
+	if purgeErr != nil {
+		return shop.Errorf(shop.ErrInternal, "purge checkouts: %v", purgeErr)
 	}
 
 	return nil
@@ -459,12 +473,13 @@ func (s *Store) completeCheckoutStepUp(ctx context.Context, rawCallback string) 
 		return nil, err
 	}
 
-	if err := cs.followCheckoutCallback(ctx, cbURL); err != nil {
+	receivedCookies, err := cs.followCheckoutCallback(ctx, cbURL)
+	if err != nil {
 		return nil, err
 	}
 
 	// Reload auth state under lock so we preserve any rotated tokens/nonces
-	// while persisting the absorbed checkout cookies.
+	// while persisting only cookies actually received during step-up callback.
 	s.mu.Lock()
 	latest, loadErr := s.loadAuthLocked()
 	if loadErr != nil {
@@ -475,7 +490,7 @@ func (s *Store) completeCheckoutStepUp(ctx context.Context, rawCallback string) 
 		s.mu.Unlock()
 		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
 	}
-	latest.CheckoutCookies = cs.exportCookies()
+	latest.CheckoutCookies = receivedCookies
 	if err := s.saveAuthLocked(latest); err != nil {
 		s.mu.Unlock()
 		return nil, err

@@ -3,6 +3,7 @@ package rakuten
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -552,25 +554,26 @@ func TestCheckoutWithAllOptsAndCSRFRotation(t *testing.T) {
 		t.Errorf("unexpected address payload: %+v", addrMap)
 	}
 
-	if calls[2].method != http.MethodPost || calls[2].path != "/shipping-method/submit" || calls[2].csrf != "csrf-2" {
-		t.Errorf("call[2] = %+v, want POST /shipping-method/submit with csrf-2", calls[2])
+	// Wizard order: Address -> Payment -> ShippingMethod -> Coupon.
+	if calls[2].method != http.MethodPut || calls[2].path != "/payment/submit" || calls[2].csrf != "csrf-2" {
+		t.Errorf("call[2] = %+v, want PUT /payment/submit with csrf-2", calls[2])
 	}
-	smMap := calls[2].body["selectedShippingMethods"].(map[string]any)["400231"].(map[string]any)
-	if smMap["methodId"] != float64(2) || smMap["carrierId"] != float64(5) {
-		t.Errorf("unexpected shipping method payload: %+v", smMap)
-	}
-
-	if calls[3].method != http.MethodPut || calls[3].path != "/payment/submit" || calls[3].csrf != "csrf-3" {
-		t.Errorf("call[3] = %+v, want PUT /payment/submit with csrf-3", calls[3])
-	}
-	pmCard := calls[3].body["selectedPaymentMethods"].(map[string]any)["400231"].(map[string]any)
+	pmCard := calls[2].body["selectedPaymentMethods"].(map[string]any)["400231"].(map[string]any)
 	if pmCard["paymentId"] != "1" || pmCard["creditCardId"] != "cc-200" || pmCard["installmentId"] != "1" {
 		t.Errorf("unexpected card payment payload: %+v", pmCard)
 	}
 
 	// After /payment/submit returned navigatePath="/order-confirmation", CSRF rotated to csrf-final-confirm!
-	if calls[4].method != http.MethodPost || calls[4].path != "/coupon/select" || calls[4].csrf != "csrf-final-confirm" {
-		t.Errorf("call[4] = %+v, want POST /coupon/select with csrf-final-confirm", calls[4])
+	if calls[3].method != http.MethodPost || calls[3].path != "/shipping-method/submit" || calls[3].csrf != "csrf-final-confirm" {
+		t.Errorf("call[3] = %+v, want POST /shipping-method/submit with csrf-final-confirm", calls[3])
+	}
+	smMap := calls[3].body["selectedShippingMethods"].(map[string]any)["400231"].(map[string]any)
+	if smMap["methodId"] != float64(2) || smMap["carrierId"] != float64(5) {
+		t.Errorf("unexpected shipping method payload: %+v", smMap)
+	}
+
+	if calls[4].method != http.MethodPost || calls[4].path != "/coupon/select" || calls[4].csrf != "csrf-3" {
+		t.Errorf("call[4] = %+v, want POST /coupon/select with csrf-3", calls[4])
 	}
 	if calls[4].body["couponCode"] != "SAVE500" || calls[4].body["shopId"] != "400231" || calls[4].body["selected"] != true {
 		t.Errorf("unexpected coupon payload: %+v", calls[4].body)
@@ -614,7 +617,10 @@ func TestCheckoutWithAllOptsAndCSRFRotation(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("bank transfer API calls = %d, want 3", len(calls))
 	}
-	pmBank := calls[2].body["selectedPaymentMethods"].(map[string]any)["400231"].(map[string]any)
+	if calls[1].path != "/payment/submit" || calls[2].path != "/shipping-method/submit" {
+		t.Fatalf("bank transfer call order = [%s, %s], want [/payment/submit, /shipping-method/submit]", calls[1].path, calls[2].path)
+	}
+	pmBank := calls[1].body["selectedPaymentMethods"].(map[string]any)["400231"].(map[string]any)
 	if pmBank["paymentId"] != "9" {
 		t.Errorf("bank paymentId = %v, want 9", pmBank["paymentId"])
 	}
@@ -685,9 +691,10 @@ func TestCheckoutStepUpAuthFlow(t *testing.T) {
 				http.Error(w, "bad code", http.StatusUnauthorized)
 				return
 			}
-			// Issue step-up cookies overriding Ra/Rb and adding Rq + jichiba-checkout-context.
-			http.SetCookie(w, &http.Cookie{Name: "Ra", Value: "ra-stepup-fresh", Path: "/"})
-			http.SetCookie(w, &http.Cookie{Name: "Rb", Value: "rb-stepup-fresh", Path: "/"})
+			// Issue domain-scoped step-up cookies overriding Ra/Rb (with strictly
+			// later expiry than RIAM's 2h TTL) and adding Rq + jichiba-checkout-context.
+			http.SetCookie(w, &http.Cookie{Name: "Ra", Value: "ra-stepup-fresh", Domain: ".step.rakuten.co.jp", Path: "/", MaxAge: 4 * 3600})
+			http.SetCookie(w, &http.Cookie{Name: "Rb", Value: "rb-stepup-fresh", Domain: ".step.rakuten.co.jp", Path: "/", MaxAge: 4 * 3600})
 			http.SetCookie(w, &http.Cookie{Name: "Rq", Value: "rq-stepup-1", Path: "/"})
 			http.SetCookie(w, &http.Cookie{Name: "jichiba-checkout-context", Value: "ctx-stepup-9", Path: "/"})
 			w.Header().Set("Location", cartSrv.URL+"/stepup-done")
@@ -1316,4 +1323,1214 @@ func TestPlaceOrderFlows(t *testing.T) {
 			t.Fatalf("checkout state must remain intact after 3DS challenge, err=%v", err)
 		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestFollowCheckoutCallbackRedactsOAuthSecrets(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("network error unwraps url.Error and strips query/fragment", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("dial tcp: connection refused")
+			}),
+		}
+		s := seedAuthedStore(t, client, nil)
+		_, err := s.Login(ctx, map[string]string{
+			"checkout_callback": "https://ui-api.cart.step.rakuten.co.jp/login?code=SECRET_OAUTH_CODE_123&state=SECRET_STATE_999#fragsecret",
+		})
+		if err == nil {
+			t.Fatal("expected network error, got nil")
+		}
+		msg := err.Error()
+		for _, secret := range []string{"SECRET_OAUTH_CODE_123", "SECRET_STATE_999", "fragsecret", "code=", "state="} {
+			if strings.Contains(msg, secret) {
+				t.Errorf("error message leaked secret %q: %s", secret, msg)
+			}
+		}
+		if !strings.Contains(msg, "https://ui-api.cart.step.rakuten.co.jp/login") {
+			t.Errorf("error message missing sanitized URL: %s", msg)
+		}
+		if !strings.Contains(msg, "connection refused") {
+			t.Errorf("error message missing inner error: %s", msg)
+		}
+	})
+
+	t.Run("invalid redirect Location unwraps url.Error and omits redirect query secrets", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Invalid percent-escape in Location triggers currentURL.Parse error
+			// whose *url.Error.URL contains the raw Location with secret params.
+			w.Header().Set("Location", "https://sp.cart.step.rakuten.co.jp/%ZZ?code=LEAKED_LOC_CODE&state=LEAKED_LOC_STATE")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		s := seedAuthedStore(t, srv.Client(), nil)
+		s.endpoints.checkoutAPIBaseURL = srv.URL
+
+		_, err := s.Login(ctx, map[string]string{
+			"checkout_callback": srv.URL + "/login?code=INITIAL_SECRET&state=INITIAL_STATE",
+		})
+		if err == nil {
+			t.Fatal("expected invalid redirect URL error, got nil")
+		}
+		msg := err.Error()
+		for _, secret := range []string{"LEAKED_LOC_CODE", "LEAKED_LOC_STATE", "INITIAL_SECRET", "INITIAL_STATE"} {
+			if strings.Contains(msg, secret) {
+				t.Errorf("redirect parse error leaked secret %q: %s", secret, msg)
+			}
+		}
+		if !strings.Contains(msg, srv.URL+"/login") {
+			t.Errorf("redirect parse error missing sanitized origin URL: %s", msg)
+		}
+	})
+}
+
+func TestMultiShopPaymentAndCouponSelection(t *testing.T) {
+	ctx := context.Background()
+
+	sampleTwoShopCart := func() map[string]any {
+		return map[string]any{
+			"checkoutUser":     map[string]any{"isLoggedIn": true},
+			"shopDisplayOrder": map[string]any{"cart": []string{"400231", "400232"}},
+			"shops": map[string]any{
+				"400231": map[string]any{"shopId": 400231, "shopName": "Shop One"},
+				"400232": map[string]any{"shopId": 400232, "shopName": "Shop Two"},
+			},
+			"shopItems": map[string]any{
+				"400231": map[string]any{
+					"itemDisplayOrder": []string{"OL-1"},
+					"items": map[string]any{
+						"OL-1": map[string]any{"orderLineId": "OL-1", "shopId": 400231, "itemId": 1001, "itemName": "Item 1", "price": 1000, "quantity": 1},
+					},
+				},
+				"400232": map[string]any{
+					"itemDisplayOrder": []string{"OL-2"},
+					"items": map[string]any{
+						"OL-2": map[string]any{"orderLineId": "OL-2", "shopId": 400232, "itemId": 2002, "itemName": "Item 2", "price": 2000, "quantity": 1},
+					},
+				},
+			},
+			"shopItemSubtotals": map[string]any{
+				"SUM": map[string]any{"itemTotalPrice": 3000, "itemTotalCount": 2},
+			},
+		}
+	}
+
+	sampleTwoShopStep1 := func() map[string]any {
+		return map[string]any{
+			"checkoutUser":     map[string]any{"isLoggedIn": true},
+			"shopDisplayOrder": map[string]any{"order": []string{"400231", "400232"}},
+			"shopItemSubtotals": map[string]any{
+				"SUM": map[string]any{"itemTotalPrice": 3000, "shippingFee": 0, "paymentAmount": 3000},
+			},
+			"paymentInfo": map[string]any{
+				"shopPayments": map[string]any{
+					"400231": map[string]any{
+						"payments": map[string]any{
+							"1":  map[string]any{"paymentName": "Credit Card"},
+							"9":  map[string]any{"paymentName": "Bank Transfer"},
+							"13": map[string]any{"paymentName": "7-Eleven"},
+						},
+					},
+					"400232": map[string]any{
+						"payments": map[string]any{
+							// Shop 2 supports Bank Transfer (9) only, NOT Credit Card (1) or 7-Eleven (13).
+							"9": map[string]any{"paymentName": "Bank Transfer"},
+						},
+					},
+				},
+				"userCreditCards": map[string]any{
+					"creditCardsDisplayOrder": []string{"cc-100"},
+					"creditCards": map[string]any{
+						"cc-100": map[string]any{"brandId": 1, "last4digit": "4242", "expiry": "08/28"},
+					},
+				},
+			},
+			"shopCoupons": map[string][]map[string]any{
+				"400231": {
+					{"couponCode": "SHOP1_OFF", "couponName": "Shop 1 Off", "usable": true},
+				},
+				"400232": {
+					{"couponCode": "SHOP2_OFF", "couponName": "Shop 2 Off", "usable": true},
+				},
+			},
+		}
+	}
+
+	var (
+		mu          sync.Mutex
+		paymentBody map[string]any
+		couponBody  map[string]any
+		paymentHits int
+	)
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cart/":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleTwoShopCart(), "csrf-0")))
+		case "/order-confirmation":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleTwoShopStep1(), "csrf-1")))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cartSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cart/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+		case "/payment/submit":
+			mu.Lock()
+			paymentHits++
+			paymentBody = decoded
+			mu.Unlock()
+			// Return empty body (no paymentInfo) to test multi-shop local fallback!
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case "/coupon/select":
+			mu.Lock()
+			couponBody = decoded
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	s := seedAuthedStore(t, cartSrv.Client(), nil)
+	s.endpoints.cartBaseURL = cartSrv.URL
+	s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+	// 1. Selecting method:9 (supported by both shops) + coupon owned by shop 400232.
+	res, err := s.Checkout(ctx, &shop.CheckoutOpts{
+		PaymentMethodID: "method:9",
+		CouponCode:      "SHOP2_OFF",
+	})
+	if err != nil {
+		t.Fatalf("multi-shop Checkout() error: %v", err)
+	}
+	selPayments := paymentBody["selectedPaymentMethods"].(map[string]any)
+	for _, sid := range []string{"400231", "400232"} {
+		entry, ok := selPayments[sid].(map[string]any)
+		if !ok || entry["paymentId"] != "9" {
+			t.Errorf("selectedPaymentMethods[%s] = %#v, want paymentId=9", sid, selPayments[sid])
+		}
+	}
+	if couponBody["shopId"] != "400232" || couponBody["couponCode"] != "SHOP2_OFF" {
+		t.Errorf("/coupon/select body = %#v, want shopId=400232 couponCode=SHOP2_OFF", couponBody)
+	}
+	if res.PaymentMethod == nil || res.PaymentMethod.ID != "method:9" {
+		t.Errorf("res.PaymentMethod = %+v, want method:9 via local fallback", res.PaymentMethod)
+	}
+
+	// 2. Selecting method:13 (unsupported by shop 400232) fails cleanly BEFORE hitting /payment/submit.
+	paymentHitsBefore := paymentHits
+	if _, err := s.Checkout(ctx, &shop.CheckoutOpts{PaymentMethodID: "method:13"}); !shop.IsNotFound(err) {
+		t.Fatalf("unsupported method:13 err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.Checkout(ctx, &shop.CheckoutOpts{PaymentMethodID: "card:cc-100"}); !shop.IsNotFound(err) {
+		t.Fatalf("unsupported card:cc-100 on shop 400232 err = %v, want ErrNotFound", err)
+	}
+	if paymentHits != paymentHitsBefore {
+		t.Errorf("/payment/submit should not have been called when a shop rejects the payment method; hits delta=%d", paymentHits-paymentHitsBefore)
+	}
+
+	// 3. Unknown coupon code falls back to primaryShopID (400231).
+	if _, err := s.Checkout(ctx, &shop.CheckoutOpts{CouponCode: "UNKNOWN_CODE"}); err != nil {
+		t.Fatalf("Checkout(unknown coupon fallback) error: %v", err)
+	}
+	if couponBody["shopId"] != "400231" {
+		t.Errorf("fallback coupon shopId = %v, want primaryShopID 400231", couponBody["shopId"])
+	}
+}
+
+func TestCheckoutCookiesFreshnessDeletionAndHostOnlyScoping(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("callback persists only Set-Cookie headers and ignores deletion cookies", func(t *testing.T) {
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Send ONLY Rq, jichiba-checkout-context, and deletion cookies for Ra & Rb.
+			// Do NOT send Rz at all!
+			w.Header().Add("Set-Cookie", "Rq=rq-only-1; Domain=.step.rakuten.co.jp; Path=/")
+			w.Header().Add("Set-Cookie", "jichiba-checkout-context=ctx-only-1; Path=/")
+			w.Header().Add("Set-Cookie", "Ra=deleted; Domain=.step.rakuten.co.jp; Path=/; Max-Age=0")
+			w.Header().Add("Set-Cookie", "Rb=deleted; Domain=.step.rakuten.co.jp; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, apiSrv.Client(), nil)
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		if _, err := s.Login(ctx, map[string]string{"checkout_callback": apiSrv.URL + "/login?code=abc"}); err != nil {
+			t.Fatalf("Login(checkout_callback) error: %v", err)
+		}
+
+		st, err := s.loadAuth()
+		if err != nil {
+			t.Fatalf("loadAuth: %v", err)
+		}
+		got := make(map[string]string)
+		for _, c := range st.CheckoutCookies {
+			got[c.Name] = c.Value
+		}
+		if got["Rq"] != "rq-only-1" || got["jichiba-checkout-context"] != "ctx-only-1" {
+			t.Errorf("CheckoutCookies missing received cookies: %+v", st.CheckoutCookies)
+		}
+		for _, forbidden := range []string{"Rz", "Ra", "Rb"} {
+			if _, present := got[forbidden]; present {
+				t.Errorf("seeded/deleted auth cookie %q must NOT be persisted in CheckoutCookies: %+v", forbidden, st.CheckoutCookies)
+			}
+		}
+	})
+
+	t.Run("Ra and Rb freshness comparison vs RIAM rotation", func(t *testing.T) {
+		s := seedAuthedStore(t, nil, nil)
+		fixedNow := s.now()
+
+		// Persist older Ra (exp +1h < RIAM +2h), session-only Rb (no expiry), and fresher Rz (+6h > RIAM +2h).
+		st, _ := s.loadAuth()
+		st.CheckoutCookies = []storedCookie{
+			{Name: "Ra", Value: "ra-stale-stepup", Domain: ".step.rakuten.co.jp", Path: "/", Expires: fixedNow.Add(1 * time.Hour).Format(time.RFC3339)},
+			{Name: "Rb", Value: "rb-session-stepup", Domain: ".step.rakuten.co.jp", Path: "/"},
+			{Name: "Rz", Value: "rz-fresher-stepup", Domain: ".step.rakuten.co.jp", Path: "/", Expires: fixedNow.Add(6 * time.Hour).Format(time.RFC3339)},
+		}
+		if err := s.saveAuth(st); err != nil {
+			t.Fatalf("saveAuth: %v", err)
+		}
+
+		cs, err := s.newCartSession("rz-val-1", "ra-val-1", "rb-val-1", true)
+		if err != nil {
+			t.Fatalf("newCartSession: %v", err)
+		}
+		cartU, _ := url.Parse(s.endpoints.cartBaseURL + "/cart/")
+		hdr := cs.cookieHeaderForURL(cartU)
+
+		if !strings.Contains(hdr, "Ra=ra-val-1") || strings.Contains(hdr, "ra-stale-stepup") {
+			t.Errorf("expected fresher RIAM Ra to win over older step-up Ra: %q", hdr)
+		}
+		if !strings.Contains(hdr, "Rb=rb-val-1") || strings.Contains(hdr, "rb-session-stepup") {
+			t.Errorf("expected RIAM Rb to win over session-only step-up Rb: %q", hdr)
+		}
+		if !strings.Contains(hdr, "Rz=rz-fresher-stepup") || strings.Contains(hdr, "rz-val-1") {
+			t.Errorf("expected strictly fresher domain-scoped step-up Rz to replace base RIAM Rz: %q", hdr)
+		}
+
+		// Now simulate RIAM rotating Rz to +12h -> fresh RIAM Rz must beat +6h step-up Rz!
+		st.RzCookie = "rz-riam-rotated"
+		st.RzExpiry = fixedNow.Add(12 * time.Hour).Format(time.RFC3339)
+		_ = s.saveAuth(st)
+
+		cs2, err := s.newCartSession("rz-riam-rotated", "ra-val-1", "rb-val-1", true)
+		if err != nil {
+			t.Fatalf("newCartSession(rotated): %v", err)
+		}
+		hdr2 := cs2.cookieHeaderForURL(cartU)
+		if !strings.Contains(hdr2, "Rz=rz-riam-rotated") || strings.Contains(hdr2, "rz-fresher-stepup") {
+			t.Errorf("expected rotated RIAM Rz (+12h) to beat persisted step-up Rz (+6h): %q", hdr2)
+		}
+	})
+
+	t.Run("host-only and single-host step-up cookies do not delete base .rakuten.co.jp cookies", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				hdr := make(http.Header)
+				// Host-only Ra on ui-api.cart.step.rakuten.co.jp with fresher expiry (+6h).
+				hdr.Add("Set-Cookie", "Ra=ra-hostonly-ui; Path=/; Max-Age=21600")
+				// Domain-scoped Rb on .ui-api.cart.step.rakuten.co.jp (does NOT cover sp.cart.step.rakuten.co.jp!).
+				hdr.Add("Set-Cookie", "Rb=rb-singlehost-ui; Domain=.ui-api.cart.step.rakuten.co.jp; Path=/; Max-Age=21600")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+				}, nil
+			}),
+		}
+
+		s := seedAuthedStore(t, client, nil)
+		// Keep default production endpoints: sp.cart.step.rakuten.co.jp and ui-api.cart.step.rakuten.co.jp.
+		if _, err := s.Login(ctx, map[string]string{
+			"checkout_callback": "https://ui-api.cart.step.rakuten.co.jp/login?code=stepup",
+		}); err != nil {
+			t.Fatalf("Login(checkout_callback) error: %v", err)
+		}
+
+		cs, err := s.newCartSession("rz-val-1", "ra-val-1", "rb-val-1", true)
+		if err != nil {
+			t.Fatalf("newCartSession: %v", err)
+		}
+
+		spURL, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
+		uiURL, _ := url.Parse("https://ui-api.cart.step.rakuten.co.jp/cart/submit")
+
+		spHdr := cs.cookieHeaderForURL(spURL)
+		if !strings.Contains(spHdr, "Ra=ra-val-1") {
+			t.Errorf("sp.cart.step.rakuten.co.jp lost base .rakuten.co.jp Ra due to host-only ui-api cookie: %q", spHdr)
+		}
+		if !strings.Contains(spHdr, "Rb=rb-val-1") {
+			t.Errorf("sp.cart.step.rakuten.co.jp lost base .rakuten.co.jp Rb due to single-host ui-api cookie: %q", spHdr)
+		}
+		if strings.Contains(spHdr, "ra-hostonly-ui") || strings.Contains(spHdr, "rb-singlehost-ui") {
+			t.Errorf("ui-api-scoped cookies leaked to sp.cart.step.rakuten.co.jp: %q", spHdr)
+		}
+
+		uiHdr := cs.cookieHeaderForURL(uiURL)
+		if !strings.Contains(uiHdr, "Ra=ra-hostonly-ui") || !strings.Contains(uiHdr, "Rb=rb-singlehost-ui") {
+			t.Errorf("ui-api.cart.step.rakuten.co.jp missing host/single-host step-up cookies: %q", uiHdr)
+		}
+	})
+}
+
+func TestLogoutPurgesCheckoutsAndAccountKeyBinding(t *testing.T) {
+	ctx := context.Background()
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cart/":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+		case "/order-confirmation":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleStep1Payload(), "csrf-confirm")))
+		}
+	}))
+	defer cartSrv.Close()
+
+	var commitHits int
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cart/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+		case "/order/commit":
+			commitHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/complete"})
+		}
+	}))
+	defer apiSrv.Close()
+
+	s := seedAuthedStore(t, cartSrv.Client(), nil)
+	s.endpoints.cartBaseURL = cartSrv.URL
+	s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+	s.endpoints.authBaseURL = apiSrv.URL
+
+	// Bind auth state to Account A.
+	st, _ := s.loadAuth()
+	st.IDTokenSub = "rakuten-user-A"
+	_ = s.saveAuth(st)
+
+	cr1, err := s.Checkout(ctx, nil)
+	if err != nil {
+		t.Fatalf("Checkout 1 error: %v", err)
+	}
+	cr2, err := s.Checkout(ctx, nil)
+	if err != nil {
+		t.Fatalf("Checkout 2 error: %v", err)
+	}
+
+	// Verify key-aliasing rejection (sanitizeKey(".rk_...") == "rk_...").
+	if _, err := s.loadCheckout("." + cr1.CheckoutID); !shop.IsNotFound(err) {
+		t.Errorf("loadCheckout(.%s) = %v, want ErrNotFound", cr1.CheckoutID, err)
+	}
+	if _, err := s.PlaceOrder(ctx, ".."+cr1.CheckoutID); !shop.IsNotFound(err) {
+		t.Errorf("PlaceOrder(..%s) = %v, want ErrNotFound", cr1.CheckoutID, err)
+	}
+
+	// Verify AccountID binding: switching to Account B rejects Account A's checkout.
+	st, _ = s.loadAuth()
+	st.IDTokenSub = "rakuten-user-B"
+	_ = s.saveAuth(st)
+
+	if _, err := s.PlaceOrder(ctx, cr1.CheckoutID); !shop.IsAuthExpired(err) {
+		t.Errorf("PlaceOrder(different account) = %v, want ErrAuthExpired", err)
+	}
+	if commitHits != 0 {
+		t.Fatalf("expected 0 /order/commit hits on account mismatch, got %d", commitHits)
+	}
+
+	// Verify Logout purges ALL persisted nsCheckouts entries.
+	keysBefore, err := config.ListStates(s.configDir, s.handle, nsCheckouts)
+	if err != nil || len(keysBefore) != 2 {
+		t.Fatalf("ListStates before Logout = %v (err=%v), want 2 entries", keysBefore, err)
+	}
+
+	if err := s.Logout(ctx); err != nil {
+		t.Fatalf("Logout() error: %v", err)
+	}
+
+	keysAfter, err := config.ListStates(s.configDir, s.handle, nsCheckouts)
+	if err != nil {
+		t.Fatalf("ListStates after Logout error: %v", err)
+	}
+	if len(keysAfter) != 0 {
+		t.Errorf("nsCheckouts not purged by Logout: remaining=%v", keysAfter)
+	}
+	if _, err := s.loadCheckout(cr1.CheckoutID); !shop.IsNotFound(err) {
+		t.Errorf("cr1 still loadable after Logout: %v", err)
+	}
+	if _, err := s.loadCheckout(cr2.CheckoutID); !shop.IsNotFound(err) {
+		t.Errorf("cr2 still loadable after Logout: %v", err)
+	}
+}
+
+func TestPlaceOrderRedirectsAnd3DSPersistence(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu              sync.Mutex
+		commitRedirect  string
+		rotateCSRF      string
+		commitSetCookie string
+	)
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cart/":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+		case "/order-confirmation":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleStep1Payload(), "csrf-initial")))
+		}
+	}))
+	defer cartSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cart/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+		case "/order/commit":
+			mu.Lock()
+			redir := commitRedirect
+			csrf := rotateCSRF
+			ck := commitSetCookie
+			mu.Unlock()
+			if csrf != "" {
+				w.Header().Set("x-csrf-token", csrf)
+			}
+			if ck != "" {
+				w.Header().Add("Set-Cookie", ck)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"redirectUrl": redir,
+			})
+		}
+	}))
+	defer apiSrv.Close()
+
+	s := seedAuthedStore(t, cartSrv.Client(), nil)
+	s.endpoints.cartBaseURL = cartSrv.URL
+	s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+	t.Run("auth redirect returns ErrAuthExpired with checkoutAuthUrl before 3DS check", func(t *testing.T) {
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+
+		const authURL = "https://login.account.rakuten.com/sso/authorize?prompt=login"
+		mu.Lock()
+		commitRedirect = authURL
+		rotateCSRF = ""
+		commitSetCookie = ""
+		mu.Unlock()
+
+		_, err = s.PlaceOrder(ctx, cr.CheckoutID)
+		if !shop.IsAuthExpired(err) {
+			t.Fatalf("PlaceOrder(auth redirect) = %v, want ErrAuthExpired", err)
+		}
+		se := err.(*shop.Error)
+		if se.Details["checkoutAuthUrl"] != authURL {
+			t.Errorf("Details[checkoutAuthUrl] = %v, want %q", se.Details["checkoutAuthUrl"], authURL)
+		}
+		if _, has3DS := se.Details["requires3DS"]; has3DS {
+			t.Errorf("auth redirect must not set requires3DS: %+v", se.Details)
+		}
+	})
+
+	t.Run("checkout /error redirect returns ErrStoreError without requires3DS", func(t *testing.T) {
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+
+		errURL := cartSrv.URL + "/error?code=E_STOCK"
+		mu.Lock()
+		commitRedirect = errURL
+		rotateCSRF = ""
+		commitSetCookie = ""
+		mu.Unlock()
+
+		_, err = s.PlaceOrder(ctx, cr.CheckoutID)
+		se, ok := err.(*shop.Error)
+		if !ok || se.Code != shop.ErrStoreError {
+			t.Fatalf("PlaceOrder(/error redirect) = %v, want ErrStoreError", err)
+		}
+		if _, has3DS := se.Details["requires3DS"]; has3DS {
+			t.Errorf("/error redirect must NOT set requires3DS: %+v", se.Details)
+		}
+		if se.Details["redirectUrl"] != errURL {
+			t.Errorf("Details[redirectUrl] = %v, want %q", se.Details["redirectUrl"], errURL)
+		}
+	})
+
+	t.Run("3DS2 redirect persists rotated CSRF token and cookies", func(t *testing.T) {
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+
+		const tdsURL = "https://acs.cardissuer.example/3ds2/challenge"
+		mu.Lock()
+		commitRedirect = tdsURL
+		rotateCSRF = "csrf-rotated-by-3ds"
+		commitSetCookie = "tds-state=tx-888; Path=/"
+		mu.Unlock()
+
+		_, err = s.PlaceOrder(ctx, cr.CheckoutID)
+		se, ok := err.(*shop.Error)
+		if !ok || se.Code != shop.ErrStoreError || se.Details["requires3DS"] != true {
+			t.Fatalf("PlaceOrder(3DS2) = %v, want ErrStoreError with requires3DS=true", err)
+		}
+
+		saved, err := s.loadCheckout(cr.CheckoutID)
+		if err != nil {
+			t.Fatalf("loadCheckout: %v", err)
+		}
+		if saved.CSRFToken != "csrf-rotated-by-3ds" {
+			t.Errorf("saved.CSRFToken = %q, want csrf-rotated-by-3ds", saved.CSRFToken)
+		}
+		foundCookie := false
+		for _, c := range saved.Cookies {
+			if c.Name == "tds-state" && c.Value == "tx-888" {
+				foundCookie = true
+			}
+		}
+		if !foundCookie {
+			t.Errorf("rotated 3DS cookie missing from persisted checkout state: %+v", saved.Cookies)
+		}
+	})
+}
+
+func TestMultiStepWizardStateMergeAndLocalFallbacks(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cart/":
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 2), "csrf-0")))
+		case "/shipping-address":
+			// Step 2: shipping addresses + top-level requiredUserToDecide + shipping options + payment categories.
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser":         map[string]any{"isLoggedIn": true},
+				"requiredUserToDecide": []string{"paymentSelection"},
+				"shippingInfo": map[string]any{
+					"shippingAddressesDisplayOrder": []string{"addr-home", "addr-work"},
+					"shippingAddresses": map[string]any{
+						"addr-home": map[string]any{"lastName": "Yamada", "firstName": "Taro", "prefectureId": "13", "city": "Shibuya", "street": "1-1", "defaultAddress": true, "selected": true},
+						"addr-work": map[string]any{"lastName": "Yamada", "firstName": "Taro", "prefectureId": "27", "city": "Osaka", "street": "2-2", "defaultAddress": false, "selected": false},
+					},
+				},
+				"shopShippingMethods": map[string]any{
+					"400231": map[string]any{
+						"shippingMethodDetails": []map[string]any{
+							{"methodId": 1, "carrierId": 1, "methodDisplayName": "Standard", "fee": 550},
+							{"methodId": 2, "carrierId": 5, "methodDisplayName": "Mail Bin", "fee": 0},
+						},
+						"selectedShippingMethod": map[string]any{"methodId": 1, "carrierId": 1},
+					},
+				},
+			}, "csrf-step2")))
+		case "/payment":
+			// Step 3: OMITS shippingInfo & shopShippingMethods completely!
+			// Includes paymentCategories & payments, no selectedPaymentMethod yet.
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser": map[string]any{"isLoggedIn": true},
+				"paymentInfo": map[string]any{
+					"shopPayments": map[string]any{
+						"400231": map[string]any{
+							"payments": map[string]any{
+								"1":  map[string]any{"paymentName": "クレジットカード"},
+								"9":  map[string]any{"paymentName": "銀行振込"},
+								"13": map[string]any{"paymentName": "セブンイレブン"},
+							},
+							"paymentCategories": []map[string]any{
+								{"categoryId": "1", "categoryName": "クレジットカード", "paymentIds": []string{"1"}},
+								{"categoryId": "8", "categoryName": "銀行振込", "paymentIds": []string{"9"}},
+								{"categoryId": "12", "categoryName": "コンビニ", "paymentIds": []string{"13"}},
+							},
+						},
+					},
+				},
+			}, "csrf-step3")))
+		case "/shipping-method":
+			// Step 4: OMITS shippingInfo and paymentInfo!
+			// Sends partial shopShippingMethods with empty details & nil selectedShippingMethod (must preserve prior!).
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser": map[string]any{"isLoggedIn": true},
+				"uiControl": map[string]any{
+					"requiredUserToDecide": []string{"deliveryDate"},
+				},
+				"shopShippingMethods": map[string]any{
+					"400231": map[string]any{},
+				},
+			}, "csrf-step4")))
+		case "/order-confirmation":
+			// Final page: omits shippingInfo & shopShippingMethods; sends partial paymentInfo without
+			// selectedPaymentMethod or paymentCategories (mergeStep1State must preserve both!).
+			_, _ = w.Write([]byte(renderCartHTML(t, map[string]any{
+				"checkoutUser": map[string]any{"isLoggedIn": true},
+				"paymentInfo": map[string]any{
+					"shopPayments": map[string]any{
+						"400231": map[string]any{},
+					},
+				},
+				"shopItemSubtotals": map[string]any{
+					"SUM": map[string]any{"itemTotalPrice": 3960, "shippingFee": 0, "paymentAmount": 3960},
+				},
+			}, "csrf-confirm")))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cartSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cart/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/shipping-address"})
+		case "/shipping-address/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/payment"})
+		case "/payment/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/shipping-method"})
+		case "/shipping-method/submit":
+			_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+		case "/coupon/select":
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	s := seedAuthedStore(t, cartSrv.Client(), nil)
+	s.endpoints.cartBaseURL = cartSrv.URL
+	s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+	res, err := s.Checkout(ctx, &shop.CheckoutOpts{
+		AddressID:       "addr-work",
+		PaymentMethodID: "method:9",
+		ShippingOption:  "2:5",
+		CouponCode:      "WIZARD10",
+	})
+	if err != nil {
+		t.Fatalf("multi-step wizard Checkout() error: %v", err)
+	}
+
+	// Verify wizard call order: Address -> Payment -> ShippingMethod -> Coupon.
+	wantPaths := []string{
+		"/cart/submit",
+		"/shipping-address/submit",
+		"/payment/submit",
+		"/shipping-method/submit",
+		"/coupon/select",
+	}
+	if len(paths) != len(wantPaths) {
+		t.Fatalf("paths = %v, want %v", paths, wantPaths)
+	}
+	for i := range wantPaths {
+		if paths[i] != wantPaths[i] {
+			t.Errorf("paths[%d] = %q, want %q (all=%v)", i, paths[i], wantPaths[i], paths)
+		}
+	}
+
+	// Local fallback MUST have updated address, payment, and shipping method even
+	// though each mutation returned a navigatePath whose target page omitted the prior slice!
+	if res.ShippingAddress == nil || res.ShippingAddress.ID != "addr-work" {
+		t.Errorf("ShippingAddress = %+v, want addr-work", res.ShippingAddress)
+	}
+	if res.PaymentMethod == nil || res.PaymentMethod.ID != "method:9" || res.PaymentMethod.Label != "銀行振込" {
+		t.Errorf("PaymentMethod = %+v, want method:9 (preserved across empty paymentInfo merge)", res.PaymentMethod)
+	}
+	if len(res.ShippingOptions) != 2 {
+		t.Errorf("len(ShippingOptions) = %d, want 2 (preserved across empty shopShippingMethods merge)", len(res.ShippingOptions))
+	}
+	if res.SelectedShipping == nil || res.SelectedShipping.ID != "2:5" {
+		t.Errorf("SelectedShipping = %+v, want 2:5", res.SelectedShipping)
+	}
+
+	// Warnings must combine BOTH top-level requiredUserToDecide and uiControl.requiredUserToDecide!
+	wantWarn := map[string]bool{
+		"action required: paymentSelection": false,
+		"action required: deliveryDate":     false,
+	}
+	for _, w := range res.Warnings {
+		if _, ok := wantWarn[w]; ok {
+			wantWarn[w] = true
+		}
+	}
+	for msg, found := range wantWarn {
+		if !found {
+			t.Errorf("missing expected warning %q in %v", msg, res.Warnings)
+		}
+	}
+}
+
+func TestFreeShippingZeroPreserved(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, subtotals map[string]any, wantShipping int64) {
+		t.Helper()
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(2500, 2), "csrf-0")))
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			st := sampleStep1Payload()
+			st["shopItemSubtotals"] = subtotals
+			// Selected shipping option carries a nominal fee of 550 JPY.
+			st["shopShippingMethods"].(map[string]any)["400231"].(map[string]any)["selectedShippingMethod"] = map[string]any{"methodId": 1, "carrierId": 1}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(st)
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, cartSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		res, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+		if res.Shipping != jpyMoney(wantShipping) {
+			t.Errorf("Shipping = %+v, want %d JPY", res.Shipping, wantShipping)
+		}
+	}
+
+	t.Run("explicit SUM shippingFee=0 is NOT overwritten by selectedShipping fee", func(t *testing.T) {
+		runCase(t, map[string]any{
+			"SUM": map[string]any{
+				"itemTotalPrice":  5000,
+				"shippingFee":     0,
+				"shippingFeeType": "free",
+				"paymentAmount":   5000,
+			},
+		}, 0)
+	})
+
+	t.Run("absent ShopItemSubtotals still falls back to selectedShipping fee", func(t *testing.T) {
+		runCase(t, nil, 550)
+	})
+}
+
+func TestPlaceOrderConcurrencyAndFreshRIAMCookies(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent PlaceOrder calls serialize and never double-commit", func(t *testing.T) {
+		var commitHits atomic.Int32
+
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/cart/":
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+			case "/order-confirmation":
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleStep1Payload(), "csrf-confirm")))
+			}
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/cart/submit":
+				_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+			case "/order/commit":
+				commitHits.Add(1)
+				time.Sleep(60 * time.Millisecond)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"navigatePath": "/complete",
+					"orderInfoList": []map[string]any{
+						{"shopId": "400231", "orderNumber": "400231-20261224-000999"},
+					},
+				})
+			}
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, cartSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+
+		var (
+			wg        sync.WaitGroup
+			mu        sync.Mutex
+			successes int
+			notFounds int
+		)
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				order, placeErr := s.PlaceOrder(ctx, cr.CheckoutID)
+				mu.Lock()
+				defer mu.Unlock()
+				if placeErr == nil && order != nil {
+					successes++
+				} else if shop.IsNotFound(placeErr) {
+					notFounds++
+				} else {
+					t.Errorf("unexpected PlaceOrder error: %v", placeErr)
+				}
+			}()
+		}
+		wg.Wait()
+
+		if got := commitHits.Load(); got != 1 {
+			t.Errorf("/order/commit called %d times, want exactly 1", got)
+		}
+		if successes != 1 || notFounds != 2 {
+			t.Errorf("successes=%d notFounds=%d, want 1 and 2", successes, notFounds)
+		}
+	})
+
+	t.Run("PlaceOrder overlays fresh RIAM cookies without clobbering checkout-specific or fresher step-up cookies", func(t *testing.T) {
+		var (
+			mu           sync.Mutex
+			commitCookie string
+		)
+
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/cart/":
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+			case "/order-confirmation":
+				http.SetCookie(w, &http.Cookie{Name: "jichiba-checkout-context", Value: "ctx-keep-1", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "Rq", Value: "rq-keep-1", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "Rp", Value: "rp-keep-1", Path: "/"})
+				// Step-up Rb with +10h expiry (strictly fresher than RIAM's +2h expiry).
+				http.SetCookie(w, &http.Cookie{Name: "Rb", Value: "rb-stepup-fresher", Domain: ".step.rakuten.co.jp", Path: "/", MaxAge: 10 * 3600})
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleStep1Payload(), "csrf-confirm")))
+			}
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/cart/submit":
+				_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+			case "/order/commit":
+				mu.Lock()
+				commitCookie = r.Header.Get("Cookie")
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"navigatePath": "/complete",
+					"orderInfoList": []map[string]any{
+						{"shopId": "400231", "orderNumber": "400231-20261224-000555"},
+					},
+				})
+			}
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, cartSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+
+		// Simulate RIAM rotating Rz and Ra after Checkout was previewed.
+		st, _ := s.loadAuth()
+		st.RzCookie = "rz-fresh-after-checkout"
+		st.RzExpiry = s.now().Add(12 * time.Hour).Format(time.RFC3339)
+		st.RaCookie = "ra-fresh-after-checkout"
+		st.RaExpiry = s.now().Add(12 * time.Hour).Format(time.RFC3339)
+		_ = s.saveAuth(st)
+
+		if _, err := s.PlaceOrder(ctx, cr.CheckoutID); err != nil {
+			t.Fatalf("PlaceOrder: %v", err)
+		}
+
+		for _, want := range []string{
+			"Rz=rz-fresh-after-checkout",
+			"Ra=ra-fresh-after-checkout",
+			"Rb=rb-stepup-fresher",
+			"jichiba-checkout-context=ctx-keep-1",
+			"Rq=rq-keep-1",
+			"Rp=rp-keep-1",
+		} {
+			if !strings.Contains(commitCookie, want) {
+				t.Errorf("/order/commit Cookie missing %q: %q", want, commitCookie)
+			}
+		}
+		if strings.Contains(commitCookie, "rz-val-1") || strings.Contains(commitCookie, "ra-val-1") || strings.Contains(commitCookie, "rb-val-1") {
+			t.Errorf("/order/commit Cookie leaked stale RIAM cookies: %q", commitCookie)
+		}
+	})
+}
+
+func TestCheckoutURLAndCompletePathHardening(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resolveCheckoutNavigationURL rejects non-HTTP schemes and foreign hosts", func(t *testing.T) {
+		s := seedAuthedStore(t, nil, nil)
+		cs, _ := s.newCartSession("rz", "ra", "rb", false)
+
+		for _, bad := range []string{
+			"",
+			"javascript:alert(1)",
+			"ftp://sp.cart.step.rakuten.co.jp/order-confirmation",
+			"data:text/html,<h1>pwn</h1>",
+			"//evil.example.com/order-confirmation",
+			"https://evil.example.com/order-confirmation",
+		} {
+			if got, err := s.resolveCheckoutNavigationURL(cs, bad); err == nil {
+				t.Errorf("resolveCheckoutNavigationURL(%q) = %q, want error", bad, got)
+			}
+		}
+
+		got, err := s.resolveCheckoutNavigationURL(cs, "/order-confirmation?step=1")
+		if err != nil {
+			t.Fatalf("resolveCheckoutNavigationURL(valid relative) error: %v", err)
+		}
+		if got != "https://sp.cart.step.rakuten.co.jp/order-confirmation?step=1" {
+			t.Errorf("got = %q, want full cart URL", got)
+		}
+	})
+
+	t.Run("isCompletePath matches exact /complete only and rejects /3ds/complete", func(t *testing.T) {
+		for _, okPath := range []string{"/complete", "/complete/", "/COMPLETE?order=1", "/complete#done"} {
+			if !isCompletePath(okPath) {
+				t.Errorf("isCompletePath(%q) = false, want true", okPath)
+			}
+		}
+		for _, badPath := range []string{"/3ds/complete", "/auth/complete", "/complete/step", "/order-confirmation", ""} {
+			if isCompletePath(badPath) {
+				t.Errorf("isCompletePath(%q) = true, want false", badPath)
+			}
+		}
+
+		// End-to-end: /order/commit returning redirectUrl=/3ds/complete must NOT be treated as complete.
+		cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/cart/":
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+			case "/order-confirmation":
+				_, _ = w.Write([]byte(renderCartHTML(t, sampleStep1Payload(), "csrf-confirm")))
+			}
+		}))
+		defer cartSrv.Close()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/cart/submit":
+				_ = json.NewEncoder(w).Encode(map[string]any{"navigatePath": "/order-confirmation"})
+			case "/order/commit":
+				_ = json.NewEncoder(w).Encode(map[string]any{"redirectUrl": cartSrv.URL + "/3ds/complete"})
+			}
+		}))
+		defer apiSrv.Close()
+
+		s := seedAuthedStore(t, cartSrv.Client(), nil)
+		s.endpoints.cartBaseURL = cartSrv.URL
+		s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+		cr, err := s.Checkout(ctx, nil)
+		if err != nil {
+			t.Fatalf("Checkout: %v", err)
+		}
+		_, err = s.PlaceOrder(ctx, cr.CheckoutID)
+		se, ok := err.(*shop.Error)
+		if !ok || se.Code != shop.ErrStoreError || se.Details["requires3DS"] != true {
+			t.Fatalf("PlaceOrder(/3ds/complete) = %v, want ErrStoreError with requires3DS=true", err)
+		}
+	})
+
+	t.Run("cartEntryIdentity extracts variantId from Product.ID even when shopId and itemId are in Attributes", func(t *testing.T) {
+		e1 := shop.CartEntry{
+			Product: shop.Product{
+				ID:    "400231:10000209@sku-red",
+				Price: &shop.Money{Amount: 1000, Currency: "JPY"},
+				Attributes: map[string]any{
+					"shopId": "400231",
+					"itemId": "10000209",
+				},
+			},
+			Quantity: 1,
+		}
+		e2 := e1
+		e2.Product.ID = "400231:10000209@sku-blue"
+
+		s1, i1, v1 := cartEntryIdentity(e1)
+		if s1 != "400231" || i1 != "10000209" || v1 != "sku-red" {
+			t.Errorf("cartEntryIdentity(e1) = (%q, %q, %q), want (400231, 10000209, sku-red)", s1, i1, v1)
+		}
+		if computeCartHash([]shop.CartEntry{e1}) == computeCartHash([]shop.CartEntry{e2}) {
+			t.Error("changing variant in Product.ID must change computeCartHash")
+		}
+	})
+}
+
+func TestLiveStep1PaymentCategoriesPointsAndNestedMessages(t *testing.T) {
+	ctx := context.Background()
+
+	cartSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(renderCartHTML(t, sampleActiveCartPayload(1980, 1), "csrf-c")))
+	}))
+	defer cartSrv.Close()
+
+	liveStep1 := map[string]any{
+		"checkoutUser": map[string]any{"isLoggedIn": true},
+		"shopItemSubtotals": map[string]any{
+			"SUM": map[string]any{"itemTotalPrice": 1980, "shippingFee": 0, "paymentAmount": 1980},
+		},
+		"paymentInfo": map[string]any{
+			"shopPayments": map[string]any{
+				"400231": map[string]any{
+					// Live Rakuten Step 1 sends paymentCategories instead of paymentDisplayOrder!
+					"paymentCategories": []map[string]any{
+						{"categoryId": "1", "categoryName": "クレジットカード", "paymentIds": []string{"1"}},
+						{"categoryId": "12", "categoryName": "コンビニ", "paymentIds": []string{"14", "13"}},
+						{"categoryId": "8", "categoryName": "銀行振込", "paymentIds": []string{"9"}},
+					},
+					"payments": map[string]any{
+						"1":  map[string]any{"paymentName": "クレジットカード"},
+						"9":  map[string]any{"paymentName": "銀行振込"},
+						"13": map[string]any{"paymentName": "セブンイレブン"},
+						"14": map[string]any{"paymentName": "ローソン、郵便局ATM等"},
+					},
+				},
+			},
+		},
+		"pointsUsage": map[string]any{
+			"availablePoints":  1500,
+			"usePointsAndCash": "500",
+		},
+		"checkoutMessages": map[string]any{
+			"priorityHeaderMessages": []map[string]any{
+				{"message": "Priority header notice", "type": "WARN", "code": "W1"},
+			},
+			"itemMessagesForChangeDetection": map[string]any{
+				"400231": map[string]any{
+					"OL-1": []map[string]any{
+						{"text": "Item price changed since cart"},
+					},
+				},
+			},
+			"featureMessages": map[string]any{
+				"delivery": map[string]any{
+					"topMessages":  []string{"Delivery top note"},
+					"cardMessages": []any{},
+					"cardShopMessages": map[string]any{
+						"400231": []map[string]any{
+							{"description": "Shop card shipping note"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(liveStep1)
+	}))
+	defer apiSrv.Close()
+
+	s := seedAuthedStore(t, cartSrv.Client(), nil)
+	s.endpoints.cartBaseURL = cartSrv.URL
+	s.endpoints.checkoutAPIBaseURL = apiSrv.URL
+
+	// 1. Verify paymentCategories ordering (14, 13, 9; credit card 1 excluded from non-card list).
+	pms, err := s.PaymentMethods(ctx)
+	if err != nil {
+		t.Fatalf("PaymentMethods: %v", err)
+	}
+	wantIDs := []string{"method:14", "method:13", "method:9"}
+	if len(pms) != len(wantIDs) {
+		t.Fatalf("PaymentMethods = %+v, want %v", pms, wantIDs)
+	}
+	for i, want := range wantIDs {
+		if pms[i].ID != want {
+			t.Errorf("pms[%d].ID = %q, want %q (all=%+v)", i, pms[i].ID, want, pms)
+		}
+	}
+
+	// 2. Verify nested checkoutMessages extraction and metadata suppression.
+	cr, err := s.Checkout(ctx, nil)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	wantWarnings := map[string]bool{
+		"Priority header notice":        false,
+		"Item price changed since cart": false,
+		"Delivery top note":             false,
+		"Shop card shipping note":       false,
+	}
+	for _, w := range cr.Warnings {
+		if w == "WARN" || w == "W1" {
+			t.Errorf("metadata leaked into warnings: %v", cr.Warnings)
+		}
+		if _, ok := wantWarnings[w]; ok {
+			wantWarnings[w] = true
+		}
+	}
+	for msg, found := range wantWarnings {
+		if !found {
+			t.Errorf("missing expected nested warning %q in %v", msg, cr.Warnings)
+		}
+	}
+
+	// 3. Verify step1PointsUsage.UsePointsAndCash unmarshals both number and string.
+	var puNum, puStr step1PointsUsage
+	if err := json.Unmarshal([]byte(`{"usePointsAndCash": 750}`), &puNum); err != nil || int64(puNum.UsePointsAndCash) != 750 {
+		t.Errorf("UsePointsAndCash number = %d (err=%v), want 750", puNum.UsePointsAndCash, err)
+	}
+	if err := json.Unmarshal([]byte(`{"usePointsAndCash": "1250"}`), &puStr); err != nil || int64(puStr.UsePointsAndCash) != 1250 {
+		t.Errorf("UsePointsAndCash string = %d (err=%v), want 1250", puStr.UsePointsAndCash, err)
+	}
+
+	// 4. Verify step1Messages handles flat string, flat array, empty nested object cleanly.
+	var mStr, mArr, mEmpty step1Messages
+	if err := json.Unmarshal([]byte(`"Single msg"`), &mStr); err != nil || len(mStr) != 1 || mStr[0] != "Single msg" {
+		t.Errorf("step1Messages(string) = %v (err=%v)", mStr, err)
+	}
+	if err := json.Unmarshal([]byte(`["A", {"message":"B","code":"X"}, ""]`), &mArr); err != nil || len(mArr) != 2 || mArr[0] != "A" || mArr[1] != "B" {
+		t.Errorf("step1Messages(array) = %v (err=%v)", mArr, err)
+	}
+	if err := json.Unmarshal([]byte(`{"priorityHeaderMessages":[],"itemMessagesForChangeDetection":{},"featureMessages":{"a":{"topMessages":[]}}}`), &mEmpty); err != nil || len(mEmpty) != 0 {
+		t.Errorf("step1Messages(empty nested) = %v (err=%v), want empty", mEmpty, err)
+	}
 }

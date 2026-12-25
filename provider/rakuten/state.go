@@ -25,6 +25,7 @@ const (
 // cookies, CSRF token, tab ID, and last page URL needed to call /order/commit.
 type checkoutState struct {
 	CheckoutID      string              `json:"checkoutId"`
+	AccountID       string              `json:"accountId,omitempty"`
 	CartHash        string              `json:"cartHash"`
 	ShopIDs         []string            `json:"shopIds,omitempty"`
 	PrimaryShopID   string              `json:"primaryShopId,omitempty"`
@@ -79,6 +80,9 @@ func (s *Store) loadCheckout(checkoutID string) (*checkoutState, error) {
 	var state checkoutState
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, shop.Errorf(shop.ErrConfigError, "parse checkout state: %v", err)
+	}
+	if state.CheckoutID != checkoutID {
+		return nil, shop.Errorf(shop.ErrNotFound, "no checkout session for %s", checkoutID)
 	}
 
 	return &state, nil
@@ -148,7 +152,7 @@ func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) 
 		}
 	}
 
-	if (shopID == "" || shopID == "0") || (itemID == "" || itemID == "0") {
+	if (shopID == "" || shopID == "0") || (itemID == "" || itemID == "0") || variantID == "" {
 		if ref, err := parseItemID(strings.TrimSpace(entry.Product.ID)); err == nil {
 			if shopID == "" || shopID == "0" {
 				shopID = strconv.FormatInt(ref.ShopID, 10)

@@ -163,6 +163,10 @@ type Store struct {
 	// so mu is never held across network I/O.
 	tokenSem chan struct{}
 
+	// placeOrderMu serializes PlaceOrder calls on this Store to prevent
+	// concurrent double-commits of /order/commit.
+	placeOrderMu sync.Mutex
+
 	mu  sync.Mutex
 	now func() time.Time
 }

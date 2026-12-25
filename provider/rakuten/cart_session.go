@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -200,7 +201,7 @@ func (s *Store) newCartSession(rz, ra, rb string, includePersistedCheckoutCookie
 
 	// Apply RIAM Rz/Ra/Rb first so checkout-scoped cookies from step-up auth
 	// (Ra/Rb/Rq/jichiba-checkout-context) can cleanly overlay them, while
-	// preserving a fresher RIAM Rz when present.
+	// preserving fresher RIAM Rz/Ra/Rb when present.
 	cs.setAuthCookie("Rz", rz)
 	cs.setAuthCookie("Ra", ra)
 	cs.setAuthCookie("Rb", rb)
@@ -208,11 +209,13 @@ func (s *Store) newCartSession(rz, ra, rb string, includePersistedCheckoutCookie
 	if includePersistedCheckoutCookies {
 		if state, loadErr := s.loadAuth(); loadErr == nil && state != nil {
 			now := s.now()
-			var riamRzExpiry time.Time
-			if state.RzExpiry != "" {
-				if parsed, parseErr := time.Parse(time.RFC3339, state.RzExpiry); parseErr == nil {
-					riamRzExpiry = parsed
-				}
+			riamAuth := map[string]struct {
+				val    string
+				expiry string
+			}{
+				"Rz": {val: rz, expiry: state.RzExpiry},
+				"Ra": {val: ra, expiry: state.RaExpiry},
+				"Rb": {val: rb, expiry: state.RbExpiry},
 			}
 			for _, c := range state.CheckoutCookies {
 				name := strings.TrimSpace(c.Name)
@@ -230,18 +233,22 @@ func (s *Store) newCartSession(rz, ra, rb string, includePersistedCheckoutCookie
 						cookieExp = exp
 					}
 				}
-				// Preserve fresher RIAM Rz when present; only overlay persisted Rz
-				// if it carries a strictly later expiry than RIAM RzExpiry.
-				if name == "Rz" && strings.TrimSpace(rz) != "" {
-					if cookieExp.IsZero() || (!riamRzExpiry.IsZero() && !cookieExp.After(riamRzExpiry)) {
+				// Preserve fresher RIAM Rz/Ra/Rb when present; only overlay
+				// persisted Rz/Ra/Rb if it carries a strictly later expiry than
+				// the corresponding RIAM expiry.
+				if riam, isAuth := riamAuth[name]; isAuth {
+					if !isCheckoutAuthCookieFresher(cookieExp, riam.val, riam.expiry) {
 						continue
 					}
 				}
-				// When overlaying checkout-scoped auth cookies (Ra/Rb/Rz), remove
-				// the base RIAM cookie so duplicate headers with stale values are
-				// not sent alongside the step-up cookie.
+				sc := buildSessionCookie(c)
+				// Only delete the base .rakuten.co.jp Ra/Rb/Rz entry when the
+				// overriding cookie is domain-scoped (!hostOnly) and covers BOTH
+				// cartBaseURL and checkoutAPIBaseURL.
 				if name == "Ra" || name == "Rb" || name == "Rz" {
-					delete(cs.cookies, cookieKey{name: name, domain: canonicalDomain, path: "/"})
+					if s.cookieCoversCheckoutBases(sc) {
+						delete(cs.cookies, cookieKey{name: name, domain: canonicalDomain, path: "/"})
+					}
 				}
 				cs.addStoredCookie(c)
 			}
@@ -251,12 +258,79 @@ func (s *Store) newCartSession(rz, ra, rb string, includePersistedCheckoutCookie
 	return cs, nil
 }
 
-func (cs *cartSession) addStoredCookie(c storedCookie) {
+func isCheckoutAuthCookieFresher(cookieExp time.Time, riamVal, riamExpiryStr string) bool {
+	if strings.TrimSpace(riamVal) == "" {
+		return true
+	}
+	if cookieExp.IsZero() {
+		return false
+	}
+	if riamExpiryStr != "" {
+		if riamExp, err := time.Parse(time.RFC3339, riamExpiryStr); err == nil {
+			return cookieExp.After(riamExp)
+		}
+	}
+	return true
+}
+
+func authCookieExpiry(state *authState, name string) string {
+	if state == nil {
+		return ""
+	}
+	switch name {
+	case "Rz":
+		return state.RzExpiry
+	case "Ra":
+		return state.RaExpiry
+	case "Rb":
+		return state.RbExpiry
+	default:
+		return ""
+	}
+}
+
+func authCookieValue(state *authState, name string) string {
+	if state == nil {
+		return ""
+	}
+	switch name {
+	case "Rz":
+		return state.RzCookie
+	case "Ra":
+		return state.RaCookie
+	case "Rb":
+		return state.RbCookie
+	default:
+		return ""
+	}
+}
+
+func (s *Store) cookieCoversCheckoutBases(sc sessionCookie) bool {
+	if sc.hostOnly {
+		return false
+	}
+	if normalizeCookieDomain(sc.cookie.Domain) == "" {
+		return false
+	}
+	if normalizeCookiePath(sc.cookie.Path) != "/" {
+		return false
+	}
+
+	cartU, err1 := url.Parse(s.endpoints.cartBaseURL)
+	apiU, err2 := url.Parse(s.endpoints.checkoutAPIBaseURL)
+	if err1 != nil || err2 != nil || cartU.Host == "" || apiU.Host == "" {
+		return false
+	}
+
+	cartRoot := &url.URL{Scheme: cartU.Scheme, Host: cartU.Host, Path: "/"}
+	apiRoot := &url.URL{Scheme: apiU.Scheme, Host: apiU.Host, Path: "/"}
+
+	return cookieMatchesURL(sc, cartRoot) && cookieMatchesURL(sc, apiRoot)
+}
+
+func buildSessionCookie(c storedCookie) sessionCookie {
 	name := strings.TrimSpace(c.Name)
 	val := strings.TrimSpace(c.Value)
-	if !isValidCookieName(name) || !isValidCookieValue(val) {
-		return
-	}
 	path := normalizeCookiePath(c.Path)
 	keyDom := normalizeCookieDomain(c.Domain)
 	hostOnly := c.Domain != "" && !strings.HasPrefix(strings.TrimSpace(c.Domain), ".")
@@ -264,7 +338,7 @@ func (cs *cartSession) addStoredCookie(c storedCookie) {
 	if keyDom != "" && !hostOnly {
 		storedDom = "." + keyDom
 	}
-	cs.cookies[cookieKey{name: name, domain: keyDom, path: path}] = sessionCookie{
+	return sessionCookie{
 		cookie: storedCookie{
 			Name:     name,
 			Value:    val,
@@ -275,6 +349,81 @@ func (cs *cartSession) addStoredCookie(c storedCookie) {
 			HttpOnly: c.HttpOnly,
 		},
 		hostOnly: hostOnly,
+	}
+}
+
+func (cs *cartSession) addStoredCookie(c storedCookie) {
+	name := strings.TrimSpace(c.Name)
+	val := strings.TrimSpace(c.Value)
+	if !isValidCookieName(name) || !isValidCookieValue(val) {
+		return
+	}
+	sc := buildSessionCookie(c)
+	keyDom := normalizeCookieDomain(sc.cookie.Domain)
+	cs.cookies[cookieKey{name: name, domain: keyDom, path: sc.cookie.Path}] = sc
+}
+
+// overlayFreshRIAMCookies overlays fresh RIAM Rz/Ra/Rb onto a restored
+// checkout session without clobbering checkout-specific cookies (e.g.
+// jichiba-checkout-context, Rq, Rp) or strictly fresher checkout-scoped auth
+// cookies.
+func (cs *cartSession) overlayFreshRIAMCookies(rz, ra, rb string) {
+	var state *authState
+	if loaded, err := cs.store.loadAuth(); err == nil {
+		state = loaded
+	}
+
+	entries := []struct {
+		name      string
+		val       string
+		expiryStr string
+	}{
+		{name: "Rz", val: strings.TrimSpace(rz), expiryStr: authCookieExpiry(state, "Rz")},
+		{name: "Ra", val: strings.TrimSpace(ra), expiryStr: authCookieExpiry(state, "Ra")},
+		{name: "Rb", val: strings.TrimSpace(rb), expiryStr: authCookieExpiry(state, "Rb")},
+	}
+
+	now := cs.store.now()
+	for _, e := range entries {
+		if e.val == "" || !isValidCookieValue(e.val) {
+			continue
+		}
+
+		hasFresherCovering := false
+		for k, sc := range cs.cookies {
+			if k.name != e.name {
+				continue
+			}
+			var existingExp time.Time
+			if sc.cookie.Expires != "" {
+				if parsed, err := parseCookieExpires(sc.cookie.Expires); err == nil {
+					if !parsed.After(now) {
+						delete(cs.cookies, k)
+						continue
+					}
+					existingExp = parsed
+				}
+			}
+			if isCheckoutAuthCookieFresher(existingExp, e.val, e.expiryStr) {
+				if cs.store.cookieCoversCheckoutBases(sc) {
+					hasFresherCovering = true
+				}
+				continue
+			}
+			delete(cs.cookies, k)
+		}
+
+		if !hasFresherCovering {
+			cs.cookies[cookieKey{name: e.name, domain: canonicalDomain, path: "/"}] = sessionCookie{
+				cookie: storedCookie{
+					Name:   e.name,
+					Value:  e.val,
+					Domain: "." + canonicalDomain,
+					Path:   "/",
+				},
+				hostOnly: false,
+			}
+		}
 	}
 }
 
@@ -433,17 +582,50 @@ func (cs *cartSession) loadPageState(ctx context.Context, pageURL string, dest a
 	}
 }
 
+func sanitizeURLForError(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	clean := &url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return clean.String()
+}
+
+func sanitizeCallbackError(err error) string {
+	for {
+		var ue *url.Error
+		if !errors.As(err, &ue) || ue.Err == nil {
+			break
+		}
+		err = ue.Err
+	}
+	msg := err.Error()
+	// net/http's Client.Do formats unparseable redirect Location headers with
+	// %v (not %w), embedding the raw Location URL (including ?code=&state=).
+	if strings.Contains(msg, "failed to parse Location header") {
+		return "invalid redirect Location header"
+	}
+	if strings.Contains(msg, "malformed MIME header") {
+		return "malformed HTTP response header"
+	}
+	return msg
+}
+
 // followCheckoutCallback fetches a checkout step-up callback URL, following
 // allowed *.step.rakuten.co.jp / configured cart & checkout API redirects and
-// absorbing all Set-Cookie headers into the session.
-func (cs *cartSession) followCheckoutCallback(ctx context.Context, callbackURL *url.URL) error {
+// absorbing all Set-Cookie headers into the session. It returns only the valid,
+// non-expired cookies actually received via Set-Cookie during the callback flow.
+func (cs *cartSession) followCheckoutCallback(ctx context.Context, callbackURL *url.URL) ([]storedCookie, error) {
 	currentURL := callbackURL
-	receivedAuthCookie := make(map[string]bool)
+	receivedKeys := make(map[cookieKey]bool)
 
 	for redirects := 0; ; redirects++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, currentURL.String(), nil)
 		if err != nil {
-			return shop.Errorf(shop.ErrInternal, "build rakuten checkout callback request: %v", err)
+			return nil, shop.Errorf(shop.ErrInternal, "build rakuten checkout callback request (%s): %s", sanitizeURLForError(currentURL), sanitizeCallbackError(err))
 		}
 
 		req.Header.Set("User-Agent", ichibaAppUserAgent)
@@ -455,19 +637,16 @@ func (cs *cartSession) followCheckoutCallback(ctx context.Context, callbackURL *
 
 		resp, err := cs.store.client.Do(req)
 		if err != nil {
-			return shop.Errorf(shop.ErrNetwork, "rakuten checkout callback request: %v", err)
+			return nil, shop.Errorf(shop.ErrNetwork, "rakuten checkout callback request (%s): %s", sanitizeURLForError(currentURL), sanitizeCallbackError(err))
 		}
 
-		setCookies := resp.Header.Values("Set-Cookie")
-		for _, raw := range setCookies {
-			nameVal, _, _ := strings.Cut(raw, ";")
-			name, _, hasEq := strings.Cut(nameVal, "=")
-			name = strings.TrimSpace(name)
-			if hasEq && (name == "Ra" || name == "Rb" || name == "Rz") {
-				receivedAuthCookie[name] = true
-			}
+		setKeys, deletedKeys := cs.absorbSetCookies(currentURL, resp.Header.Values("Set-Cookie"))
+		for _, k := range deletedKeys {
+			delete(receivedKeys, k)
 		}
-		cs.absorbSetCookies(currentURL, setCookies)
+		for _, k := range setKeys {
+			receivedKeys[k] = true
+		}
 		if tok := strings.TrimSpace(resp.Header.Get("x-csrf-token")); tok != "" {
 			cs.csrfToken = tok
 		}
@@ -477,23 +656,23 @@ func (cs *cartSession) followCheckoutCallback(ctx context.Context, callbackURL *
 			_ = resp.Body.Close()
 
 			if redirects >= maxCartRedirects {
-				return shop.Errorf(shop.ErrStoreError, "rakuten checkout callback exceeded %d redirects", maxCartRedirects)
+				return nil, shop.Errorf(shop.ErrStoreError, "rakuten checkout callback exceeded %d redirects", maxCartRedirects)
 			}
 
 			loc := strings.TrimSpace(resp.Header.Get("Location"))
 			if loc == "" {
-				return shop.Errorf(shop.ErrStoreError, "rakuten checkout callback redirect (%d) missing Location header", resp.StatusCode)
+				return nil, shop.Errorf(shop.ErrStoreError, "rakuten checkout callback redirect (%d) missing Location header", resp.StatusCode)
 			}
 
 			nextURL, parseErr := currentURL.Parse(loc)
 			if parseErr != nil {
-				return shop.Errorf(shop.ErrStoreError, "rakuten checkout callback invalid redirect URL: %v", parseErr)
+				return nil, shop.Errorf(shop.ErrStoreError, "rakuten checkout callback invalid redirect URL (%s): %s", sanitizeURLForError(currentURL), sanitizeCallbackError(parseErr))
 			}
 			if isRakutenAuthRedirect(nextURL, cs.store.endpoints.authBaseURL, callbackURL) {
-				return shop.Errorf(shop.ErrAuthFailed, "rakuten checkout callback redirected to auth host %q; retry checkout login", nextURL.Host)
+				return nil, shop.Errorf(shop.ErrAuthFailed, "rakuten checkout callback redirected to auth host %q; retry checkout login", nextURL.Host)
 			}
 			if !cs.isAllowedRedirect(callbackURL, nextURL) {
-				return shop.Errorf(shop.ErrStoreError, "rakuten checkout callback redirect to untrusted host %q", nextURL.Host)
+				return nil, shop.Errorf(shop.ErrStoreError, "rakuten checkout callback redirect to untrusted host %q", nextURL.Host)
 			}
 
 			currentURL = nextURL
@@ -503,36 +682,57 @@ func (cs *cartSession) followCheckoutCallback(ctx context.Context, callbackURL *
 		body, readErr := readResponseBody(resp, "rakuten checkout callback")
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return readErr
+			return nil, readErr
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return shop.Errorf(shop.ErrAuthFailed, "rakuten checkout callback rejected (%d)", resp.StatusCode)
+			return nil, shop.Errorf(shop.ErrAuthFailed, "rakuten checkout callback rejected (%d)", resp.StatusCode)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return mapCartPageHTTPStatusError(resp.StatusCode, body)
+			return nil, mapCartPageHTTPStatusError(resp.StatusCode, body)
 		}
 
 		cs.lastPageURL = currentURL.String()
 
-		// If step-up auth issued a new Ra/Rb/Rz scoped to a more specific host or
-		// domain (e.g. .step.rakuten.co.jp or httptest loopback), drop the old
-		// base RIAM .rakuten.co.jp entry so exportCookies doesn't keep duplicates.
-		for name := range receivedAuthCookie {
-			baseKey := cookieKey{name: name, domain: canonicalDomain, path: "/"}
-			hasOther := false
-			for k := range cs.cookies {
-				if k.name == name && k != baseKey {
-					hasOther = true
-					break
+		// For any non-deletion Ra/Rb/Rz actually received during callback, only
+		// delete the base RIAM .rakuten.co.jp entry if the received cookie is
+		// fresher than RIAM, domain-scoped (!hostOnly), and covers both
+		// cartBaseURL and checkoutAPIBaseURL.
+		var riamState *authState
+		if st, loadErr := cs.store.loadAuth(); loadErr == nil {
+			riamState = st
+		}
+		now := cs.store.now()
+		for k := range receivedKeys {
+			if k.name != "Ra" && k.name != "Rb" && k.name != "Rz" {
+				continue
+			}
+			sc, ok := cs.cookies[k]
+			if !ok {
+				continue
+			}
+			var cookieExp time.Time
+			if sc.cookie.Expires != "" {
+				if parsed, err := parseCookieExpires(sc.cookie.Expires); err == nil {
+					if !parsed.After(now) {
+						continue
+					}
+					cookieExp = parsed
 				}
 			}
-			if hasOther {
+			if !isCheckoutAuthCookieFresher(cookieExp, authCookieValue(riamState, k.name), authCookieExpiry(riamState, k.name)) {
+				continue
+			}
+			if !cs.store.cookieCoversCheckoutBases(sc) {
+				continue
+			}
+			baseKey := cookieKey{name: k.name, domain: canonicalDomain, path: "/"}
+			if k != baseKey {
 				delete(cs.cookies, baseKey)
 			}
 		}
 
-		return nil
+		return cs.exportCookiesForKeys(receivedKeys), nil
 	}
 }
 
@@ -671,8 +871,9 @@ func extractClientTabID(topLevel string, uiControl *cartUIControl) string {
 // absorbSetCookies parses raw Set-Cookie headers while preserving quoted
 // cookie values (e.g. cart-key="...") verbatim and tracking structured Domain,
 // Path, Expires, Secure, and HttpOnly attributes so scoped deletions never
-// clobber cookies on other domains or paths.
-func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) {
+// clobber cookies on other domains or paths. It returns the cookie keys that
+// were set and deleted.
+func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) (setKeys, deletedKeys []cookieKey) {
 	now := cs.store.now()
 	for _, raw := range headers {
 		nameVal, attrPart, _ := strings.Cut(raw, ";")
@@ -772,6 +973,7 @@ func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) {
 		if hasMaxAge {
 			if maxAge <= 0 {
 				delete(cs.cookies, key)
+				deletedKeys = append(deletedKeys, key)
 				continue
 			}
 			const maxSeconds = int64(10 * 365 * 24 * 3600)
@@ -782,6 +984,7 @@ func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) {
 		} else if hasExp {
 			if !expTime.After(now) {
 				delete(cs.cookies, key)
+				deletedKeys = append(deletedKeys, key)
 				continue
 			}
 			expiresStr = expTime.UTC().Format(time.RFC3339)
@@ -799,20 +1002,29 @@ func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) {
 			},
 			hostOnly: hostOnly,
 		}
+		setKeys = append(setKeys, key)
 	}
+	return setKeys, deletedKeys
 }
 
 // exportCookies returns all valid, non-expired cookies held by this session in
 // deterministic order, preserving Domain, Path, Expires, Secure, and HttpOnly
 // attributes for persistence across Stage 4 checkout steps.
 func (cs *cartSession) exportCookies() []storedCookie {
+	return cs.exportCookiesForKeys(nil)
+}
+
+func (cs *cartSession) exportCookiesForKeys(allowed map[cookieKey]bool) []storedCookie {
 	if len(cs.cookies) == 0 {
 		return nil
 	}
 
 	now := cs.store.now()
 	out := make([]storedCookie, 0, len(cs.cookies))
-	for _, sc := range cs.cookies {
+	for k, sc := range cs.cookies {
+		if allowed != nil && !allowed[k] {
+			continue
+		}
 		c := sc.cookie
 		if !isValidCookieName(c.Name) || !isValidCookieValue(c.Value) {
 			continue
@@ -823,6 +1035,9 @@ func (cs *cartSession) exportCookies() []storedCookie {
 			}
 		}
 		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 
 	sort.Slice(out, func(i, j int) bool {

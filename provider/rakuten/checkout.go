@@ -124,19 +124,20 @@ type step1MutationResponse struct {
 }
 
 type step1StatePayload struct {
-	ClientTabID         string                             `json:"clientTabId,omitempty"`
-	CheckoutUser        *cartCheckoutUser                  `json:"checkoutUser,omitempty"`
-	UIControl           *step1UIControl                    `json:"uiControl,omitempty"`
-	ShopDisplayOrder    *step1ShopDisplayOrder             `json:"shopDisplayOrder,omitempty"`
-	Shops               map[string]cartShop                `json:"shops,omitempty"`
-	ShopItems           map[string]cartShopItems           `json:"shopItems,omitempty"`
-	ShopItemSubtotals   map[string]step1ShopItemSubtotal   `json:"shopItemSubtotals,omitempty"`
-	ShopShippingMethods map[string]step1ShopShippingMethod `json:"shopShippingMethods,omitempty"`
-	ShippingInfo        *step1ShippingInfo                 `json:"shippingInfo,omitempty"`
-	PaymentInfo         *step1PaymentInfo                  `json:"paymentInfo,omitempty"`
-	ShopCoupons         map[string][]step1Coupon           `json:"shopCoupons,omitempty"`
-	PointsUsage         *step1PointsUsage                  `json:"pointsUsage,omitempty"`
-	CheckoutMessages    step1Messages                      `json:"checkoutMessages,omitempty"`
+	ClientTabID          string                             `json:"clientTabId,omitempty"`
+	CheckoutUser         *cartCheckoutUser                  `json:"checkoutUser,omitempty"`
+	UIControl            *step1UIControl                    `json:"uiControl,omitempty"`
+	RequiredUserToDecide step1Decisions                     `json:"requiredUserToDecide,omitempty"`
+	ShopDisplayOrder     *step1ShopDisplayOrder             `json:"shopDisplayOrder,omitempty"`
+	Shops                map[string]cartShop                `json:"shops,omitempty"`
+	ShopItems            map[string]cartShopItems           `json:"shopItems,omitempty"`
+	ShopItemSubtotals    map[string]step1ShopItemSubtotal   `json:"shopItemSubtotals,omitempty"`
+	ShopShippingMethods  map[string]step1ShopShippingMethod `json:"shopShippingMethods,omitempty"`
+	ShippingInfo         *step1ShippingInfo                 `json:"shippingInfo,omitempty"`
+	PaymentInfo          *step1PaymentInfo                  `json:"paymentInfo,omitempty"`
+	ShopCoupons          map[string][]step1Coupon           `json:"shopCoupons,omitempty"`
+	PointsUsage          *step1PointsUsage                  `json:"pointsUsage,omitempty"`
+	CheckoutMessages     step1Messages                      `json:"checkoutMessages,omitempty"`
 }
 
 func (p *step1StatePayload) hasInlineStep1State() bool {
@@ -318,6 +319,13 @@ type step1ShopPayment struct {
 	SelectedPaymentMethod *step1SelectedPaymentMethod      `json:"selectedPaymentMethod,omitempty"`
 	Payments              map[string]step1PaymentMethodDef `json:"payments,omitempty"`
 	PaymentDisplayOrder   []flexString                     `json:"paymentDisplayOrder,omitempty"`
+	PaymentCategories     []step1PaymentCategory           `json:"paymentCategories,omitempty"`
+}
+
+type step1PaymentCategory struct {
+	CategoryID   flexString   `json:"categoryId,omitempty"`
+	CategoryName string       `json:"categoryName,omitempty"`
+	PaymentIDs   []flexString `json:"paymentIds,omitempty"`
 }
 
 type step1SelectedPaymentMethod struct {
@@ -358,17 +366,21 @@ type step1Coupon struct {
 }
 
 type step1PointsUsage struct {
-	AvailablePoints flexInt64 `json:"availablePoints,omitempty"`
-	HoldingPoint    flexInt64 `json:"holdingPoint,omitempty"`
-	RemainingPoints flexInt64 `json:"remainingPoints,omitempty"`
-	UsePoints       flexInt64 `json:"usePoints,omitempty"`
-	UseAmountType   string    `json:"useAmountType,omitempty"`
-	Amount          flexInt64 `json:"amount,omitempty"`
+	AvailablePoints  flexInt64 `json:"availablePoints,omitempty"`
+	HoldingPoint     flexInt64 `json:"holdingPoint,omitempty"`
+	RemainingPoints  flexInt64 `json:"remainingPoints,omitempty"`
+	UsePoints        flexInt64 `json:"usePoints,omitempty"`
+	UsePointsAndCash flexInt64 `json:"usePointsAndCash,omitempty"`
+	UseAmountType    string    `json:"useAmountType,omitempty"`
+	Amount           flexInt64 `json:"amount,omitempty"`
 }
 
 // step1Messages extracts warning strings from checkoutMessages whether shaped
-// as []string, []{message|text|description}, or map[string]any.
+// as []string, []{message|text|description}, flat objects, or Rakuten's nested
+// {priorityHeaderMessages, itemMessagesForChangeDetection, featureMessages} tree.
 type step1Messages []string
+
+const maxMessageDepth = 16
 
 func (m *step1Messages) UnmarshalJSON(data []byte) error {
 	b := bytes.TrimSpace(data)
@@ -377,80 +389,88 @@ func (m *step1Messages) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
+	out := make([]string, 0)
+	if err := collectMessageTexts(b, 0, &out); err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
+func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
+	if depth > maxMessageDepth {
+		return nil
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return nil
+	}
+
 	switch b[0] {
-	case '[':
-		var rawList []json.RawMessage
-		if err := json.Unmarshal(b, &rawList); err != nil {
-			return err
-		}
-		var out []string
-		for _, raw := range rawList {
-			if msg := extractMessageText(raw); msg != "" {
-				out = append(out, msg)
-			}
-		}
-		*m = out
-		return nil
-	case '{':
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(b, &obj); err != nil {
-			return err
-		}
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var out []string
-		for _, k := range keys {
-			if msg := extractMessageText(obj[k]); msg != "" {
-				out = append(out, msg)
-			}
-		}
-		*m = out
-		return nil
 	case '"':
 		var s string
 		if err := json.Unmarshal(b, &s); err != nil {
 			return err
 		}
 		if s = strings.TrimSpace(s); s != "" {
-			*m = []string{s}
+			*out = append(*out, s)
+		}
+		return nil
+	case '[':
+		var rawList []json.RawMessage
+		if err := json.Unmarshal(b, &rawList); err != nil {
+			return err
+		}
+		for _, item := range rawList {
+			if err := collectMessageTexts(item, depth+1, out); err != nil {
+				return err
+			}
+		}
+		return nil
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(b, &obj); err != nil {
+			return err
+		}
+		// If this object carries a leaf string message field (message/text/
+		// description/errorMessage), treat it as a message record so sibling
+		// metadata fields (code/type/severity) are not emitted as warnings.
+		isLeafMsg := false
+		for _, field := range []string{"message", "text", "description", "errorMessage"} {
+			rawVal, ok := obj[field]
+			if !ok {
+				continue
+			}
+			trimmed := bytes.TrimSpace(rawVal)
+			if len(trimmed) > 0 && trimmed[0] == '"' {
+				isLeafMsg = true
+				var s string
+				if json.Unmarshal(trimmed, &s) == nil {
+					if s = strings.TrimSpace(s); s != "" {
+						*out = append(*out, s)
+						return nil
+					}
+				}
+			}
+		}
+		if isLeafMsg {
+			return nil
+		}
+
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if err := collectMessageTexts(obj[k], depth+1, out); err != nil {
+				return err
+			}
 		}
 		return nil
 	default:
 		return nil
 	}
-}
-
-func extractMessageText(raw json.RawMessage) string {
-	b := bytes.TrimSpace(raw)
-	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
-		return ""
-	}
-	if b[0] == '"' {
-		var s string
-		if json.Unmarshal(b, &s) == nil {
-			return strings.TrimSpace(s)
-		}
-		return ""
-	}
-	if b[0] == '{' {
-		var obj struct {
-			Message     string `json:"message"`
-			Text        string `json:"text"`
-			Description string `json:"description"`
-			ErrorMsg    string `json:"errorMessage"`
-		}
-		if json.Unmarshal(b, &obj) == nil {
-			for _, cand := range []string{obj.Message, obj.Text, obj.Description, obj.ErrorMsg} {
-				if s := strings.TrimSpace(cand); s != "" {
-					return s
-				}
-			}
-		}
-	}
-	return ""
 }
 
 // --- Mutation & Commit Wire Types ---
@@ -596,22 +616,20 @@ func (s *Store) initiateCheckoutSession(ctx context.Context) (*checkoutSession, 
 
 func (s *Store) resolveCheckoutNavigationURL(cs *cartSession, rawTarget string) (string, error) {
 	rawTarget = strings.TrimSpace(rawTarget)
+	if rawTarget == "" {
+		return "", shop.Errorf(shop.ErrStoreError, "empty rakuten checkout navigation target")
+	}
 	cartOrigin, err := url.Parse(s.endpoints.cartBaseURL)
 	if err != nil {
 		return "", shop.Errorf(shop.ErrInternal, "parse cart base URL: %v", err)
 	}
 
-	var targetURL *url.URL
-	if strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") {
-		targetURL, err = url.Parse(rawTarget)
-		if err != nil {
-			return "", shop.Errorf(shop.ErrStoreError, "invalid rakuten checkout redirect URL: %v", err)
-		}
-	} else {
-		targetURL, err = url.Parse(joinURL(s.endpoints.cartBaseURL, rawTarget))
-		if err != nil {
-			return "", shop.Errorf(shop.ErrStoreError, "invalid rakuten checkout navigatePath: %v", err)
-		}
+	targetURL, err := cartOrigin.Parse(rawTarget)
+	if err != nil {
+		return "", shop.Errorf(shop.ErrStoreError, "invalid rakuten checkout navigation URL: %v", err)
+	}
+	if (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
+		return "", shop.Errorf(shop.ErrStoreError, "unsupported rakuten checkout navigation scheme %q", targetURL.Scheme)
 	}
 
 	if isRakutenAuthRedirect(targetURL, s.endpoints.authBaseURL, cartOrigin) {
@@ -620,7 +638,7 @@ func (s *Store) resolveCheckoutNavigationURL(cs *cartSession, rawTarget string) 
 			"rakuten checkout step-up authentication required; open checkoutAuthUrl and run 'shop login --store %s checkout_callback=<redirect-url>'",
 			s.handle,
 		).WithDetails(map[string]any{
-			"checkoutAuthUrl": rawTarget,
+			"checkoutAuthUrl": targetURL.String(),
 		})
 	}
 
@@ -675,8 +693,14 @@ func (s *Store) Checkout(ctx context.Context, opts *shop.CheckoutOpts) (*shop.Ch
 
 	cr := mapStep1CheckoutResult(checkoutID, sess)
 
+	var accountID string
+	if auth, loadErr := s.loadAuth(); loadErr == nil && auth != nil {
+		accountID = strings.TrimSpace(auth.IDTokenSub)
+	}
+
 	state := &checkoutState{
 		CheckoutID:      checkoutID,
+		AccountID:       accountID,
 		CartHash:        cartHash,
 		ShopIDs:         sess.shopIDs,
 		PrimaryShopID:   sess.primaryShopID,
@@ -706,9 +730,25 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 		return nil, shop.Errorf(shop.ErrInvalidInput, "checkoutID is required")
 	}
 
+	s.placeOrderMu.Lock()
+	defer s.placeOrderMu.Unlock()
+
 	saved, err := s.loadCheckout(checkoutID)
 	if err != nil {
 		return nil, err
+	}
+
+	currentAuth, err := s.loadAuth()
+	if err != nil {
+		return nil, err
+	}
+	if currentAuth == nil || !currentAuth.isAuthenticated() {
+		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
+	}
+	savedAccountID := strings.TrimSpace(saved.AccountID)
+	currentAccountID := strings.TrimSpace(currentAuth.IDTokenSub)
+	if (savedAccountID != "" || currentAccountID != "") && savedAccountID != currentAccountID {
+		return nil, shop.Errorf(shop.ErrAuthExpired, "checkout session belongs to a different Rakuten account; run 'shop checkout' again")
 	}
 
 	// Cart-change guard: re-verify live cart before committing the order.
@@ -723,7 +763,13 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 		return nil, shop.Errorf(shop.ErrCartChanged, "cart changed since checkout preview; run 'shop checkout' again")
 	}
 
+	rz, ra, rb, err := s.ensureCookies(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+
 	cs := s.restoreCartSession(saved)
+	cs.overlayFreshRIAMCookies(rz, ra, rb)
 
 	var commitResp orderCommitResponse
 	if err := cs.doUIAPI(ctx, http.MethodPost, "/order/commit", orderCommitRequest{RegisterNewCreditCard: false}, false, &commitResp); err != nil {
@@ -734,7 +780,39 @@ func (s *Store) PlaceOrder(ctx context.Context, checkoutID string) (*shop.Order,
 	navPath := strings.TrimSpace(commitResp.NavigatePath)
 
 	if redirectURL != "" && !s.isCompleteRedirect(redirectURL) {
-		// Preserve checkout state so the caller can complete 3DS2 verification.
+		cartOrigin, _ := url.Parse(s.endpoints.cartBaseURL)
+		var parsedRedirect *url.URL
+		if cartOrigin != nil {
+			parsedRedirect, _ = cartOrigin.Parse(redirectURL)
+		} else {
+			parsedRedirect, _ = url.Parse(redirectURL)
+		}
+
+		if parsedRedirect != nil && isRakutenAuthRedirect(parsedRedirect, s.endpoints.authBaseURL, cartOrigin) {
+			return nil, shop.Errorf(
+				shop.ErrAuthExpired,
+				"rakuten order commit requires re-authentication; open checkoutAuthUrl and run 'shop login --store %s checkout_callback=<redirect-url>'",
+				s.handle,
+			).WithDetails(map[string]any{
+				"checkoutAuthUrl": redirectURL,
+			})
+		}
+
+		if s.isCheckoutErrorRedirect(parsedRedirect) {
+			return nil, shop.Errorf(
+				shop.ErrStoreError,
+				"rakuten order commit redirected to checkout error page",
+			).WithDetails(map[string]any{
+				"redirectUrl": redirectURL,
+			})
+		}
+
+		// Preserve checkout state (including any rotated CSRF token and cookies)
+		// so the caller can complete 3DS2 verification.
+		saved.CSRFToken = cs.csrfToken
+		saved.Cookies = cs.exportCookies()
+		_ = s.saveCheckout(saved)
+
 		return nil, shop.Errorf(
 			shop.ErrStoreError,
 			"rakuten order requires 3DS/external verification; open redirectUrl to complete",
@@ -798,32 +876,50 @@ func (s *Store) isCompleteRedirect(rawURL string) bool {
 	return isAllowedCartRedirect(cartOrigin, u, s.allowedCheckoutBases()...)
 }
 
+func (s *Store) isCheckoutErrorRedirect(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	cartOrigin, _ := url.Parse(s.endpoints.cartBaseURL)
+	if !isAllowedCartRedirect(cartOrigin, u, s.allowedCheckoutBases()...) {
+		return false
+	}
+	p := strings.ToLower(strings.TrimSpace(u.Path))
+	p = strings.TrimRight(p, "/")
+	return p == "/error" || strings.HasPrefix(p, "/error/")
+}
+
 func isCompletePath(p string) bool {
 	p = strings.ToLower(strings.TrimSpace(p))
 	if q := strings.IndexByte(p, '?'); q >= 0 {
 		p = p[:q]
 	}
+	if f := strings.IndexByte(p, '#'); f >= 0 {
+		p = p[:f]
+	}
 	p = strings.TrimRight(p, "/")
-	return p == "/complete" || strings.HasSuffix(p, "/complete")
+	return p == "/complete"
 }
 
 // --- Checkout Option Mutations ---
 
 func (s *Store) applyCheckoutOpts(ctx context.Context, sess *checkoutSession, opts *shop.CheckoutOpts) error {
+	// Follow Rakuten's Step 2 -> 3 -> 4 wizard order:
+	// Address -> Payment -> ShippingMethod -> Coupon.
 	if addrID := strings.TrimSpace(opts.AddressID); addrID != "" {
 		if err := s.applyAddressOpt(ctx, sess, addrID); err != nil {
 			return err
 		}
 	}
 
-	if shipOpt := strings.TrimSpace(opts.ShippingOption); shipOpt != "" {
-		if err := s.applyShippingOpt(ctx, sess, shipOpt); err != nil {
+	if pmID := strings.TrimSpace(opts.PaymentMethodID); pmID != "" {
+		if err := s.applyPaymentOpt(ctx, sess, pmID); err != nil {
 			return err
 		}
 	}
 
-	if pmID := strings.TrimSpace(opts.PaymentMethodID); pmID != "" {
-		if err := s.applyPaymentOpt(ctx, sess, pmID); err != nil {
+	if shipOpt := strings.TrimSpace(opts.ShippingOption); shipOpt != "" {
+		if err := s.applyShippingOpt(ctx, sess, shipOpt); err != nil {
 			return err
 		}
 	}
@@ -855,10 +951,13 @@ func (s *Store) applyAddressOpt(ctx context.Context, sess *checkoutSession, addr
 		return err
 	}
 
-	hadShippingUpdate := resp.ShippingInfo != nil || strings.TrimSpace(resp.NavigatePath) != "" || strings.TrimSpace(resp.RedirectURL) != ""
-	if err := s.applyMutationResponse(ctx, sess, &resp); err != nil {
+	navState, err := s.applyMutationResponse(ctx, sess, &resp)
+	if err != nil {
 		return err
 	}
+
+	hadShippingUpdate := (resp.ShippingInfo != nil && len(resp.ShippingInfo.ShippingAddresses) > 0) ||
+		(navState != nil && navState.ShippingInfo != nil && len(navState.ShippingInfo.ShippingAddresses) > 0)
 
 	// If server did not echo shippingInfo back, reflect selection locally.
 	if !hadShippingUpdate && sess.step1.ShippingInfo != nil {
@@ -891,10 +990,19 @@ func (s *Store) applyShippingOpt(ctx context.Context, sess *checkoutSession, raw
 		return err
 	}
 
-	hadShippingMethodUpdate := len(resp.ShopShippingMethods) > 0 || strings.TrimSpace(resp.NavigatePath) != "" || strings.TrimSpace(resp.RedirectURL) != ""
-	if err := s.applyMutationResponse(ctx, sess, &resp); err != nil {
+	navState, err := s.applyMutationResponse(ctx, sess, &resp)
+	if err != nil {
 		return err
 	}
+
+	hasSelectedShipping := func(st *step1StatePayload) bool {
+		if st == nil {
+			return false
+		}
+		sm, ok := st.ShopShippingMethods[sess.primaryShopID]
+		return ok && sm.SelectedShippingMethod != nil
+	}
+	hadShippingMethodUpdate := hasSelectedShipping(&resp.step1StatePayload) || hasSelectedShipping(navState)
 
 	if !hadShippingMethodUpdate {
 		if sess.step1.ShopShippingMethods == nil {
@@ -946,15 +1054,22 @@ func resolveShippingOption(sm step1ShopShippingMethod, rawOpt string) (methodID,
 }
 
 func (s *Store) applyPaymentOpt(ctx context.Context, sess *checkoutSession, rawID string) error {
-	sel, err := resolvePaymentSelection(sess.step1.PaymentInfo, sess.primaryShopID, rawID)
-	if err != nil {
-		return err
+	shopIDs := sess.shopIDs
+	if len(shopIDs) == 0 && sess.primaryShopID != "" {
+		shopIDs = []string{sess.primaryShopID}
+	}
+
+	selected := make(map[string]paymentMethodSelection, len(shopIDs))
+	for _, sid := range shopIDs {
+		sel, err := resolvePaymentSelection(sess.step1.PaymentInfo, sid, rawID)
+		if err != nil {
+			return err
+		}
+		selected[sid] = sel
 	}
 
 	reqBody := paymentSubmitRequest{
-		SelectedPaymentMethods: map[string]paymentMethodSelection{
-			sess.primaryShopID: sel,
-		},
+		SelectedPaymentMethods: selected,
 	}
 
 	var resp step1MutationResponse
@@ -962,25 +1077,41 @@ func (s *Store) applyPaymentOpt(ctx context.Context, sess *checkoutSession, rawI
 		return err
 	}
 
-	hadPaymentUpdate := resp.PaymentInfo != nil || strings.TrimSpace(resp.NavigatePath) != "" || strings.TrimSpace(resp.RedirectURL) != ""
-	if err := s.applyMutationResponse(ctx, sess, &resp); err != nil {
+	navState, err := s.applyMutationResponse(ctx, sess, &resp)
+	if err != nil {
 		return err
 	}
+
+	hasSelectedPayments := func(st *step1StatePayload) bool {
+		if st == nil || st.PaymentInfo == nil || len(shopIDs) == 0 {
+			return false
+		}
+		for _, sid := range shopIDs {
+			sp, ok := st.PaymentInfo.ShopPayments[sid]
+			if !ok || sp.SelectedPaymentMethod == nil {
+				return false
+			}
+		}
+		return true
+	}
+	hadPaymentUpdate := hasSelectedPayments(&resp.step1StatePayload) || hasSelectedPayments(navState)
 
 	if !hadPaymentUpdate {
 		if sess.step1.PaymentInfo == nil {
 			sess.step1.PaymentInfo = &step1PaymentInfo{}
 		}
 		if sess.step1.PaymentInfo.ShopPayments == nil {
-			sess.step1.PaymentInfo.ShopPayments = make(map[string]step1ShopPayment)
+			sess.step1.PaymentInfo.ShopPayments = make(map[string]step1ShopPayment, len(selected))
 		}
-		sp := sess.step1.PaymentInfo.ShopPayments[sess.primaryShopID]
-		sp.SelectedPaymentMethod = &step1SelectedPaymentMethod{
-			PaymentID:     flexString(sel.PaymentID),
-			CreditCardID:  flexString(sel.CreditCardID),
-			InstallmentID: flexString(sel.InstallmentID),
+		for sid, sel := range selected {
+			sp := sess.step1.PaymentInfo.ShopPayments[sid]
+			sp.SelectedPaymentMethod = &step1SelectedPaymentMethod{
+				PaymentID:     flexString(sel.PaymentID),
+				CreditCardID:  flexString(sel.CreditCardID),
+				InstallmentID: flexString(sel.InstallmentID),
+			}
+			sess.step1.PaymentInfo.ShopPayments[sid] = sp
 		}
-		sess.step1.PaymentInfo.ShopPayments[sess.primaryShopID] = sp
 	}
 
 	return nil
@@ -1014,6 +1145,11 @@ func resolvePaymentSelection(info *step1PaymentInfo, shopID, rawID string) (paym
 				return paymentMethodSelection{}, shop.Errorf(shop.ErrInvalidInput, "credit card %q is expired", rawID)
 			}
 		}
+		if len(payments) > 0 {
+			if _, ok := payments[paymentMethodIDCreditCard]; !ok {
+				return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "credit card payment not supported for shop %s", shopID)
+			}
+		}
 		return paymentMethodSelection{
 			PaymentID:     paymentMethodIDCreditCard,
 			CreditCardID:  cardID,
@@ -1028,7 +1164,7 @@ func resolvePaymentSelection(info *step1PaymentInfo, shopID, rawID string) (paym
 		}
 		if len(payments) > 0 {
 			if _, ok := payments[payID]; !ok {
-				return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "payment method %q not found", rawID)
+				return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "payment method %q not supported for shop %s", rawID, shopID)
 			}
 		}
 		return paymentMethodSelection{
@@ -1040,6 +1176,11 @@ func resolvePaymentSelection(info *step1PaymentInfo, shopID, rawID string) (paym
 	if card, ok := cards[rawID]; ok {
 		if card.Expired {
 			return paymentMethodSelection{}, shop.Errorf(shop.ErrInvalidInput, "credit card %q is expired", rawID)
+		}
+		if len(payments) > 0 {
+			if _, supported := payments[paymentMethodIDCreditCard]; !supported {
+				return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "credit card payment not supported for shop %s", shopID)
+			}
 		}
 		return paymentMethodSelection{
 			PaymentID:     paymentMethodIDCreditCard,
@@ -1053,13 +1194,30 @@ func resolvePaymentSelection(info *step1PaymentInfo, shopID, rawID string) (paym
 		}, nil
 	}
 
-	return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "payment method %q not found", rawID)
+	return paymentMethodSelection{}, shop.Errorf(shop.ErrNotFound, "payment method %q not found for shop %s", rawID, shopID)
 }
 
 func (s *Store) applyCouponOpt(ctx context.Context, sess *checkoutSession, couponCode string) error {
+	shopID := sess.primaryShopID
+	if sess.step1 != nil && len(sess.step1.ShopCoupons) > 0 {
+		for _, sid := range sess.shopIDs {
+			found := false
+			for _, c := range sess.step1.ShopCoupons[sid] {
+				if strings.TrimSpace(c.CouponCode) == couponCode {
+					shopID = sid
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+	}
+
 	reqBody := couponSelectRequest{
 		CouponCode: couponCode,
-		ShopID:     sess.primaryShopID,
+		ShopID:     shopID,
 		Selected:   true,
 	}
 
@@ -1068,12 +1226,13 @@ func (s *Store) applyCouponOpt(ctx context.Context, sess *checkoutSession, coupo
 		return err
 	}
 
-	return s.applyMutationResponse(ctx, sess, &resp)
+	_, err := s.applyMutationResponse(ctx, sess, &resp)
+	return err
 }
 
-func (s *Store) applyMutationResponse(ctx context.Context, sess *checkoutSession, resp *step1MutationResponse) error {
+func (s *Store) applyMutationResponse(ctx context.Context, sess *checkoutSession, resp *step1MutationResponse) (*step1StatePayload, error) {
 	if resp == nil {
-		return nil
+		return nil, nil
 	}
 
 	mergeStep1State(sess.step1, &resp.step1StatePayload)
@@ -1083,24 +1242,24 @@ func (s *Store) applyMutationResponse(ctx context.Context, sess *checkoutSession
 		target = strings.TrimSpace(resp.NavigatePath)
 	}
 	if target == "" {
-		return nil
+		return nil, nil
 	}
 
 	nextURL, err := s.resolveCheckoutNavigationURL(sess.cs, target)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var navState step1StatePayload
 	if _, err := sess.cs.loadPageState(ctx, nextURL, &navState); err != nil {
-		return err
+		return nil, err
 	}
 	if navState.CheckoutUser != nil && !navState.CheckoutUser.IsLoggedIn {
-		return shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; run 'shop login --store %s' again", s.handle)
+		return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten checkout session not authenticated; run 'shop login --store %s' again", s.handle)
 	}
 
 	mergeStep1State(sess.step1, &navState)
-	return nil
+	return &navState, nil
 }
 
 func mergeStep1State(dst, src *step1StatePayload) {
@@ -1115,7 +1274,23 @@ func mergeStep1State(dst, src *step1StatePayload) {
 		dst.CheckoutUser = src.CheckoutUser
 	}
 	if src.UIControl != nil {
-		dst.UIControl = src.UIControl
+		if dst.UIControl == nil {
+			cp := *src.UIControl
+			dst.UIControl = &cp
+		} else {
+			if src.UIControl.ClientTabID != "" {
+				dst.UIControl.ClientTabID = src.UIControl.ClientTabID
+			}
+			if src.UIControl.ActionLog != nil {
+				dst.UIControl.ActionLog = src.UIControl.ActionLog
+			}
+			if src.UIControl.RequiredUserToDecide != nil {
+				dst.UIControl.RequiredUserToDecide = src.UIControl.RequiredUserToDecide
+			}
+		}
+	}
+	if src.RequiredUserToDecide != nil {
+		dst.RequiredUserToDecide = src.RequiredUserToDecide
 	}
 	if src.ShopDisplayOrder != nil {
 		dst.ShopDisplayOrder = src.ShopDisplayOrder
@@ -1149,11 +1324,28 @@ func mergeStep1State(dst, src *step1StatePayload) {
 			dst.ShopShippingMethods = make(map[string]step1ShopShippingMethod, len(src.ShopShippingMethods))
 		}
 		for k, v := range src.ShopShippingMethods {
+			if prev, hasPrev := dst.ShopShippingMethods[k]; hasPrev {
+				if len(v.ShippingMethodDetails) == 0 && len(prev.ShippingMethodDetails) > 0 {
+					v.ShippingMethodDetails = prev.ShippingMethodDetails
+				}
+				if v.SelectedShippingMethod == nil && prev.SelectedShippingMethod != nil {
+					v.SelectedShippingMethod = prev.SelectedShippingMethod
+				}
+			}
 			dst.ShopShippingMethods[k] = v
 		}
 	}
 	if src.ShippingInfo != nil {
-		dst.ShippingInfo = src.ShippingInfo
+		if dst.ShippingInfo == nil {
+			dst.ShippingInfo = src.ShippingInfo
+		} else {
+			if len(src.ShippingInfo.ShippingAddressesDisplayOrder) > 0 {
+				dst.ShippingInfo.ShippingAddressesDisplayOrder = src.ShippingInfo.ShippingAddressesDisplayOrder
+			}
+			if len(src.ShippingInfo.ShippingAddresses) > 0 {
+				dst.ShippingInfo.ShippingAddresses = src.ShippingInfo.ShippingAddresses
+			}
+		}
 	}
 	if src.PaymentInfo != nil {
 		if dst.PaymentInfo == nil {
@@ -1164,12 +1356,19 @@ func mergeStep1State(dst, src *step1StatePayload) {
 				dst.PaymentInfo.ShopPayments = make(map[string]step1ShopPayment, len(src.PaymentInfo.ShopPayments))
 			}
 			for k, v := range src.PaymentInfo.ShopPayments {
-				prev, hasPrev := dst.PaymentInfo.ShopPayments[k]
-				if hasPrev && len(v.Payments) == 0 && len(prev.Payments) > 0 {
-					v.Payments = prev.Payments
-				}
-				if hasPrev && len(v.PaymentDisplayOrder) == 0 && len(prev.PaymentDisplayOrder) > 0 {
-					v.PaymentDisplayOrder = prev.PaymentDisplayOrder
+				if prev, hasPrev := dst.PaymentInfo.ShopPayments[k]; hasPrev {
+					if v.SelectedPaymentMethod == nil && prev.SelectedPaymentMethod != nil {
+						v.SelectedPaymentMethod = prev.SelectedPaymentMethod
+					}
+					if len(v.Payments) == 0 && len(prev.Payments) > 0 {
+						v.Payments = prev.Payments
+					}
+					if len(v.PaymentDisplayOrder) == 0 && len(prev.PaymentDisplayOrder) > 0 {
+						v.PaymentDisplayOrder = prev.PaymentDisplayOrder
+					}
+					if len(v.PaymentCategories) == 0 && len(prev.PaymentCategories) > 0 {
+						v.PaymentCategories = prev.PaymentCategories
+					}
 				}
 				dst.PaymentInfo.ShopPayments[k] = v
 			}
@@ -1360,9 +1559,15 @@ func mapStep1PaymentMethods(info *step1PaymentInfo, primaryShopID string) []shop
 
 	// 2. Non-card shop payment methods.
 	if shopPay != nil && len(shopPay.Payments) > 0 {
+		displayOrder := shopPay.PaymentDisplayOrder
+		if len(displayOrder) == 0 && len(shopPay.PaymentCategories) > 0 {
+			for _, cat := range shopPay.PaymentCategories {
+				displayOrder = append(displayOrder, cat.PaymentIDs...)
+			}
+		}
 		seen := make(map[string]struct{}, len(shopPay.Payments))
 		order := make([]string, 0, len(shopPay.Payments))
-		for _, rawID := range shopPay.PaymentDisplayOrder {
+		for _, rawID := range displayOrder {
 			id := strings.TrimSpace(string(rawID))
 			if id == "" || id == paymentMethodIDCreditCard {
 				continue
@@ -1654,8 +1859,10 @@ func mapStep1CheckoutResult(checkoutID string, sess *checkoutSession) *shop.Chec
 		pointsEarned      int64
 	)
 
+	hasSubtotals := false
 	if len(step1.ShopItemSubtotals) > 0 {
 		if sumSub, ok := step1.ShopItemSubtotals["SUM"]; ok {
+			hasSubtotals = true
 			subtotalYen = int64(sumSub.ItemTotalPrice)
 			shippingYen = int64(sumSub.ShippingFee)
 			taxYen = int64(sumSub.Tax)
@@ -1666,6 +1873,7 @@ func mapStep1CheckoutResult(checkoutID string, sess *checkoutSession) *shop.Chec
 		} else {
 			for _, sid := range sess.shopIDs {
 				if sub, ok := step1.ShopItemSubtotals[sid]; ok {
+					hasSubtotals = true
 					subtotalYen += int64(sub.ItemTotalPrice)
 					shippingYen += int64(sub.ShippingFee)
 					taxYen += int64(sub.Tax)
@@ -1681,7 +1889,7 @@ func mapStep1CheckoutResult(checkoutID string, sess *checkoutSession) *shop.Chec
 	if subtotalYen == 0 && sess.cartContents != nil {
 		subtotalYen = sess.cartContents.Subtotal.Amount
 	}
-	if shippingYen == 0 && selectedShipping != nil && selectedShipping.Price.Amount > 0 {
+	if !hasSubtotals && shippingYen == 0 && selectedShipping != nil && selectedShipping.Price.Amount > 0 {
 		shippingYen = selectedShipping.Price.Amount
 	}
 	discountYen := couponDiscountYen + pointDiscountYen
@@ -1738,6 +1946,9 @@ func collectStep1Warnings(step1 *step1StatePayload, shopIDs []string) []string {
 
 	for _, msg := range step1.CheckoutMessages {
 		add(msg)
+	}
+	for _, dec := range step1.RequiredUserToDecide {
+		add("action required: " + dec)
 	}
 	if step1.UIControl != nil {
 		for _, dec := range step1.UIControl.RequiredUserToDecide {
