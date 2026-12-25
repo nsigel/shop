@@ -146,6 +146,10 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 		return s.completeCheckoutStepUp(ctx, parsed.checkoutCallback)
 	}
 
+	if parsed.hasPasswordCreds() {
+		return s.loginWithPassword(ctx, parsed.username, parsed.password)
+	}
+
 	if parsed.hasOAuthCreds() {
 		if err := s.acquireTokenSem(ctx); err != nil {
 			return nil, err
@@ -401,10 +405,16 @@ type loginCreds struct {
 	state            string
 	browser          string
 	force            bool
+	username         string
+	password         string
 }
 
 func (c loginCreds) hasOAuthCreds() bool {
 	return c.callback != "" || c.code != "" || c.state != ""
+}
+
+func (c loginCreds) hasPasswordCreds() bool {
+	return c.username != "" || c.password != ""
 }
 
 func parseLoginCreds(creds map[string]string) (loginCreds, error) {
@@ -423,6 +433,10 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 			parsed.code = strings.TrimSpace(v)
 		case "state":
 			parsed.state = strings.TrimSpace(v)
+		case "username":
+			parsed.username = strings.TrimSpace(v)
+		case "password":
+			parsed.password = strings.TrimSpace(v)
 		case "browser":
 			b, err := strconv.ParseBool(strings.TrimSpace(v))
 			if err != nil {
@@ -436,15 +450,24 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 			}
 			parsed.force = f
 		default:
-			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, browser, or force", k)
+			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, username, password, browser, or force", k)
 		}
 	}
 
 	if hasCheckoutKey && parsed.checkoutCallback == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL is required")
 	}
-	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.browser != "" || parsed.force) {
+	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.hasPasswordCreds() || parsed.browser != "" || parsed.force) {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with other login parameters")
+	}
+	if (parsed.username != "" || parsed.password != "") && (parsed.hasOAuthCreds() || parsed.browser != "" || parsed.force) {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine username/password with callback, code, state, browser, or force")
+	}
+	if parsed.username != "" && parsed.password == "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "password is required with username")
+	}
+	if parsed.password != "" && parsed.username == "" {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "username is required with password")
 	}
 	if parsed.callback != "" && parsed.code != "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")

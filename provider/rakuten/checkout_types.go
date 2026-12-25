@@ -75,8 +75,8 @@ type step1StatePayload struct {
 }
 
 type step1OrdererContactInfo struct {
-	EmailAddress   string             `json:"emailAddress,omitempty"`
-	BillingAddress *step1OrdererAddr  `json:"billingAddress,omitempty"`
+	EmailAddress   string            `json:"emailAddress,omitempty"`
+	BillingAddress *step1OrdererAddr `json:"billingAddress,omitempty"`
 }
 
 type step1OrdererAddr struct {

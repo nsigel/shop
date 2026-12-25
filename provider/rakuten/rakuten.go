@@ -48,27 +48,30 @@ var supportedHosts = map[string]struct{}{
 	"cart.step.rakuten.co.jp":    {},
 }
 
-// endpoints holds the base URLs for Rakuten's auth, BFF, cart, and checkout
-// services. Defaults point to production and can be overridden in tests.
+// endpoints holds the base URLs for Rakuten's auth, BFF, cart, checkout, and
+// challenger services. Defaults point to production and can be overridden in
+// tests.
 type endpoints struct {
-	authBaseURL        string
-	memberIDBaseURL    string
-	guestBFFBaseURL    string
-	authedBFFBaseURL   string
-	cartBaseURL        string
-	cartAddURL         string
-	checkoutAPIBaseURL string
+	authBaseURL          string
+	memberIDBaseURL      string
+	guestBFFBaseURL      string
+	authedBFFBaseURL     string
+	cartBaseURL          string
+	cartAddURL           string
+	checkoutAPIBaseURL   string
+	challengerAPIBaseURL string
 }
 
 func defaultEndpoints() endpoints {
 	return endpoints{
-		authBaseURL:        "https://login.account.rakuten.com",
-		memberIDBaseURL:    "https://member.id.rakuten.co.jp",
-		guestBFFBaseURL:    "https://app-ichiba-gateway.rakuten.co.jp/mobile-bff/",
-		authedBFFBaseURL:   "https://mobileapp-gateway.rakuten.co.jp/mobile-bff/",
-		cartBaseURL:        "https://sp.cart.step.rakuten.co.jp",
-		cartAddURL:         "https://direct.step.rakuten.co.jp/rms/mall/cartAdd/",
-		checkoutAPIBaseURL: "https://ui-api.cart.step.rakuten.co.jp",
+		authBaseURL:          "https://login.account.rakuten.com",
+		memberIDBaseURL:      "https://member.id.rakuten.co.jp",
+		guestBFFBaseURL:      "https://app-ichiba-gateway.rakuten.co.jp/mobile-bff/",
+		authedBFFBaseURL:     "https://mobileapp-gateway.rakuten.co.jp/mobile-bff/",
+		cartBaseURL:          "https://sp.cart.step.rakuten.co.jp",
+		cartAddURL:           "https://direct.step.rakuten.co.jp/rms/mall/cartAdd/",
+		checkoutAPIBaseURL:   "https://ui-api.cart.step.rakuten.co.jp",
+		challengerAPIBaseURL: "https://challenger.api.global.rakuten.com/v1.0",
 	}
 }
 

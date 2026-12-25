@@ -40,6 +40,9 @@ shop login rakuten browser=true
 shop login rakuten
 shop login rakuten callback='<redirect-url>'
 
+# Fully headless password login — solves Rakuten's r10-challenger PoW bot protection in-process (no browser; 2FA accounts fall back to the flows above):
+shop login rakuten username='<email>' password='<password>'
+
 # Re-authenticate an expired session:
 shop login rakuten force=true
 
