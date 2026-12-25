@@ -30,17 +30,16 @@ shop login amazon
 # → .authenticated = true
 ```
 
-Rakuten Ichiba uses RIAM OAuth 2.0 + PKCE + Ed25519 DPoP:
+Rakuten Ichiba (`--store rakuten` / `rakuten.co.jp`): catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) need no login; account/cart/checkout commands use RIAM OAuth 2.0 + PKCE + Ed25519 DPoP:
 
 ```bash
-# 1. Start — returns .challenge.url for the user to open in a browser
+# 1. Start — open .challenge.url in a browser
 shop login rakuten
 
-# 2. Complete — pass the full jp.co.rakuten.android:// redirect URL (copy from address bar or DevTools Network tab)
+# 2. Complete — pass the jp.co.rakuten.android:// redirect URL (from address bar or DevTools Network tab)
 shop login rakuten callback='<redirect-url>'
-# → .authenticated = true
 
-# 3. Checkout step-up (only if checkout/addresses/payments/order place returns auth_expired with details.checkoutAuthUrl)
+# 3. Checkout step-up — only when checkout/addresses/payments/order place returns auth_expired with details.checkoutAuthUrl
 shop login rakuten checkout_callback='<redirect-url>'
 ```
 
@@ -84,7 +83,7 @@ Flags: `--sort` (relevance|price_low|price_high|rating|newest|best_seller), `--p
 
 Facebook Marketplace: `--store facebook --filter latitude=<latitude> --filter longitude=<longitude>`. Both coordinates are required; `city` is no longer supported. Search is stateless and uses one GraphQL request per native batch, with no HTML bootstrap, JavaScript discovery, or provider caches. Optional `--filter radius=` (miles, or `km` suffix). Use `--sort newest` for the newest local-pickup feed (shipping is off unless `--filter shipping=true`) and `--filter days_since_listed=N` to limit listing age to 1–365 days. Search uses native Marketplace GraphQL with explicit city coordinates, radius, sort, and listing-age variables. Search results include `attributes.location`, Facebook's Unix `attributes.creationTime` when available, with no independent distance verification. Radius is requested upstream; Facebook may include outside-radius recommendations. No `attributes.distanceKm` is supplied. `--page` follows Facebook's native cursor batches using `loadNext(24)`. `--page-size` caps a page locally without changing cursor boundaries, and `hasMore` mirrors Facebook's next-cursor state. `--min-price` / `--max-price` work. No cart or checkout.
 
-Rakuten Ichiba: `--store rakuten` (or `rakuten.co.jp` / supported subdomains). Guest operation — no login required. Prices are whole JPY (`--min-price 1000` = ¥1,000; do NOT divide by 100). Supported filters include `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<tokens>`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. `--page-size` defaults to `30` (max `60`); max `--page` is `1000`. Cursor pagination is not supported.
+Rakuten Ichiba: `--filter` supports `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` is not supported.
 
 Response: `.products[]` has id, title, price, rating, url, badge, availability. `.hasMore` for pagination.
 
@@ -94,7 +93,7 @@ Response: `.products[]` has id, title, price, rating, url, badge, availability. 
 shop product B0D1XD1ZV3
 ```
 
-Amazon product IDs are ASINs. Rakuten Ichiba product IDs are `<shopId>:<itemId>` or variant-qualified `<shopId>:<itemId>@<variantId>` (guest, no login required; `item.rakuten.co.jp` URLs are accepted as `--store` handles, while product commands expect `<shopId>:<itemId>[@<variantId>]`). Facebook Marketplace IDs are numeric listing IDs or `https://www.facebook.com/marketplace/item/<id>/` URLs. Returns title, brand, price, listPrice, rating, images, specs, features, description, seller, availability, variantInfo.
+Amazon product IDs are ASINs. Rakuten Ichiba IDs are `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>` (not product URLs). Facebook Marketplace IDs are numeric listing IDs or `https://www.facebook.com/marketplace/item/<id>/` URLs. Returns title, brand, price, listPrice, rating, images, specs, features, description, seller, availability, variantInfo.
 
 ### Variants
 
@@ -130,8 +129,6 @@ shop reviews B0D1XD1ZV3 --sort recent --rating 5 --page 2
 
 Flags: `--sort` (recent|helpful for Amazon; recent|helpful|rating for Rakuten), `--rating` (1-5), `--page` (1-100), `--page-size` (1-100 for Amazon, default 10; 1-30 for Rakuten, default 20).
 
-Rakuten Ichiba reviews are guest-accessible (no login required), capped at page size 30 and page 100.
-
 Review bodies use the full text supplied by Amazon. Preserve `attributes.possiblyTruncated` when present; do not call that body complete. Aggregate ratings are product-wide even when filtering reviews. Use `hasMore` to decide whether to request another page. Pagination follows a live feed and later pages take additional requests; errors are not evidence that a product has no reviews.
 
 ### Offers
@@ -143,7 +140,7 @@ shop offers B0D1XD1ZV3 --condition used_good
 
 Flags: `--condition` (new|used_like_new|used_good|used_fair|refurbished), `--page`, `--page-size`
 
-Rakuten Ichiba offers are guest-accessible (no login required) and perform multi-shop JAN code discovery sorted by price + shipping (falling back to the primary shop when no JAN code is present).
+Rakuten Ichiba discovers competing shops by JAN code sorted by price + shipping, falling back to the primary shop when no JAN is present.
 
 ### Cart
 
@@ -169,11 +166,7 @@ shop checkout --address <id> --payment <id> --shipping <id> --coupon <code>
 
 Returns checkoutId, items, subtotal, shipping, tax, discount, total, shippingAddress, paymentMethod, shippingOptions, estimatedDelivery, warnings. **Does NOT place the order.**
 
-Rakuten Ichiba checkout notes:
-- If `shop checkout`, `shop addresses`, `shop payments`, or `shop order place` returns `auth_expired` with `details.checkoutAuthUrl`, have the user open that URL and run `shop login rakuten checkout_callback='<redirect-url>'`, then retry.
-- `--payment` accepts `card:<cardId>` for saved cards or `method:<paymentId>` (e.g. `method:9` bank transfer, `method:13` 7-Eleven) from `shop payments`.
-- `--shipping` accepts `<methodId>:<carrierId>` from `shop checkout` `.shippingOptions[].id`.
-- Available shop coupons appear in `shop checkout` `.attributes.availableCoupons` and can be applied via `--coupon <code>`.
+Rakuten Ichiba flags: `--payment` takes `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven); `--shipping` takes `<methodId>:<carrierId>` from `.shippingOptions[].id`; `--coupon` takes codes from `.attributes.availableCoupons`.
 
 ### Place Order
 
@@ -367,13 +360,10 @@ Show 2–3 reviews max by default, top helpful first.
 
 ## Gotchas
 
-- Prices are **always minor units** (cents for USD/EUR/GBP/CAD/AUD, **whole JPY** for Rakuten Ichiba and Amazon JP). `--min-price 2000` = $20.00 in USD, or ¥2,000 in JPY. For JPY (`amount: 1299` = ¥1,299), **do NOT divide by 100**.
+- Prices are minor units: cents for USD/EUR/GBP/CAD/AUD (divide by 100), whole JPY for Rakuten Ichiba and Amazon JP (do not divide by 100).
 - `order place` is **irreversible** — real charge, no undo.
-- `addresses` and `payments` require at least one item in the cart to return results (both Amazon and Rakuten Ichiba).
-- Rakuten Ichiba guest catalog ops (`search`, `product`, `variants`, `reviews`, `offers`) need no login; `whoami`, `cart`, `addresses`, `payments`, `checkout`, and `order place` require `shop login rakuten`.
-- Rakuten Ichiba product IDs are `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>`.
-- Rakuten Ichiba `--payment` uses `card:<cardId>` or `method:<paymentId>`, `--shipping` uses `<methodId>:<carrierId>`, and `order place` may return `store_error` with `details.requires3DS = true` and `details.redirectUrl`.
-- Cart state is account/store-side (not merely local) — `cart clear` empties active items in the user's live store cart (leaving Rakuten buy-later items intact); confirm before clearing an existing cart.
-- Amazon only returns the buy-box offer from `offers` (single seller). Other providers (including Rakuten Ichiba's multi-shop JAN discovery) may return multiple offers.
+- `addresses` and `payments` require at least one item in the cart (Amazon and Rakuten Ichiba).
+- `cart clear` empties the live store cart (not merely local state; Rakuten buy-later items stay intact) — confirm before clearing an existing cart.
+- Amazon `offers` returns only the buy-box offer; other providers (e.g. Rakuten Ichiba) return multiple offers.
 - `checkout` returns a `checkoutId` tied to cart state — if anything changes, re-checkout.
 - Facebook Marketplace is read-only. Search requires paired `--filter latitude=` and `--filter longitude=`; city-slug lookup is not supported. Product details still read HTML.
