@@ -13,19 +13,12 @@ import (
 
 // generateKeyPair generates a fresh 32-byte Ed25519 seed and its corresponding
 // 32-byte public key.
-func generateKeyPair() ([]byte, ed25519.PublicKey, error) {
+func generateKeyPair() ([]byte, ed25519.PublicKey) {
 	seed := make([]byte, ed25519.SeedSize)
-	if _, err := rand.Read(seed); err != nil {
-		return nil, nil, fmt.Errorf("generate ed25519 seed: %w", err)
-	}
-
+	_, _ = rand.Read(seed)
 	priv := ed25519.NewKeyFromSeed(seed)
-	pub, ok := priv.Public().(ed25519.PublicKey)
-	if !ok {
-		return nil, nil, fmt.Errorf("unexpected ed25519 public key type")
-	}
 
-	return seed, pub, nil
+	return seed, priv.Public().(ed25519.PublicKey)
 }
 
 // publicKeyExchangeFormat encodes pub in Rakuten RIAM's r10_cepk format:
@@ -69,19 +62,11 @@ func buildDPoPProof(priv ed25519.PrivateKey, method, htu, nonce string, now time
 		return "", fmt.Errorf("invalid ed25519 private key length %d", len(priv))
 	}
 
-	pub, ok := priv.Public().(ed25519.PublicKey)
-	if !ok {
-		return "", fmt.Errorf("unexpected ed25519 public key type")
-	}
+	pub := priv.Public().(ed25519.PublicKey)
 
 	cleanHTU, err := stripQueryFragment(htu)
 	if err != nil {
 		return "", fmt.Errorf("parse dpop htu: %w", err)
-	}
-
-	jti, err := newUUIDv4()
-	if err != nil {
-		return "", fmt.Errorf("generate dpop jti: %w", err)
 	}
 
 	hdrBytes, err := json.Marshal(dpopHeader{
@@ -98,7 +83,7 @@ func buildDPoPProof(priv ed25519.PrivateKey, method, htu, nonce string, now time
 	}
 
 	claimsBytes, err := json.Marshal(dpopClaims{
-		JTI:   jti,
+		JTI:   newUUIDv4(),
 		HTM:   method,
 		HTU:   cleanHTU,
 		IAT:   now.Unix(),
@@ -132,43 +117,33 @@ func stripQueryFragment(rawURL string) (string, error) {
 }
 
 // generatePKCE produces a 32-byte random PKCE verifier and its S256 challenge.
-func generatePKCE() (verifier, challenge string, err error) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", "", fmt.Errorf("generate pkce verifier: %w", err)
-	}
+func generatePKCE() (verifier, challenge string) {
+	var buf [32]byte
+	_, _ = rand.Read(buf[:])
+	verifier = base64.RawURLEncoding.EncodeToString(buf[:])
 
-	verifier = base64.RawURLEncoding.EncodeToString(buf)
-
-	return verifier, pkceChallenge(verifier), nil
+	return verifier, pkceChallenge(verifier)
 }
 
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
-
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 // generateState produces a 16-byte random OAuth state parameter.
-func generateState() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate oauth state: %w", err)
-	}
-
-	return base64.RawURLEncoding.EncodeToString(buf), nil
+func generateState() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return base64.RawURLEncoding.EncodeToString(buf[:])
 }
 
 // newUUIDv4 generates a standard RFC 4122 version 4 UUID string.
-func newUUIDv4() (string, error) {
+func newUUIDv4() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate uuidv4: %w", err)
-	}
-
+	_, _ = rand.Read(b[:])
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
-		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

@@ -2,6 +2,7 @@ package rakuten
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -29,7 +30,7 @@ const (
 type bffCommon struct {
 	Include []string       `json:"include,omitempty"`
 	Exclude []string       `json:"exclude,omitempty"`
-	Params  map[string]any `json:"params,omitempty"`
+	Params  map[string]any `json:"params,omitzero"`
 }
 
 type bffFeatureRequest struct {
@@ -102,19 +103,15 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 }
 
 func (s *Store) doBFFEnvelope(ctx context.Context, baseURL, path, bearerToken string, reqBody any) (*bffEnvelopeResponse, error) {
-	var payload []byte
-	var err error
-	if reqBody == nil {
-		payload = []byte("{}")
-	} else {
-		payload, err = json.Marshal(reqBody)
-		if err != nil {
+	payload := []byte("{}")
+	if reqBody != nil {
+		var err error
+		if payload, err = json.Marshal(reqBody); err != nil {
 			return nil, shop.Errorf(shop.ErrInternal, "marshal rakuten bff request: %v", err)
 		}
 	}
 
-	rawURL := joinURL(baseURL, path)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, joinURL(baseURL, path), bytes.NewReader(payload))
 	if err != nil {
 		return nil, shop.Errorf(shop.ErrInternal, "build rakuten bff request: %v", err)
 	}
@@ -139,10 +136,8 @@ func (s *Store) doBFFEnvelope(ctx context.Context, baseURL, path, bearerToken st
 		return nil, err
 	}
 
-	authed := bearerToken != ""
-
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
-		return nil, mapBFFHTTPStatusError(resp.StatusCode, body, authed)
+		return nil, mapHTTPStatusError(resp.StatusCode, "rakuten bff", truncateBody(body), bearerToken != "")
 	}
 
 	var envelope bffEnvelopeResponse
@@ -206,28 +201,37 @@ func readResponseBody(resp *http.Response, label string) ([]byte, error) {
 	return body, nil
 }
 
-func mapBFFHTTPStatusError(statusCode int, body []byte, authed bool) *shop.Error {
+// mapHTTPStatusError maps HTTP or BFF feature status codes into shop.Error,
+// preserving guest vs authenticated 401/403 distinctions.
+func mapHTTPStatusError(status int, source, detail string, authed bool) *shop.Error {
+	suffix := ""
+	if detail != "" {
+		suffix = ": " + detail
+	}
+
 	switch {
-	case statusCode == http.StatusUnauthorized:
+	case status == http.StatusUnauthorized:
 		if authed {
-			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff auth expired (%d)", statusCode)
+			return shop.Errorf(shop.ErrAuthExpired, "%s auth expired (%d)", source, status)
 		}
-		return shop.Errorf(shop.ErrAuthRequired, "rakuten bff auth required (%d)", statusCode)
-	case statusCode == http.StatusForbidden:
+		return shop.Errorf(shop.ErrAuthRequired, "%s auth required (%d)", source, status)
+	case status == http.StatusForbidden:
 		if authed {
-			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff auth expired (%d)", statusCode)
+			return shop.Errorf(shop.ErrAuthExpired, "%s auth expired (%d)", source, status)
 		}
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff access forbidden (%d)", statusCode)
-	case statusCode == http.StatusNotFound:
-		return shop.Errorf(shop.ErrNotFound, "rakuten bff resource not found (%d)", statusCode)
-	case statusCode == http.StatusTooManyRequests:
-		return shop.Errorf(shop.ErrRateLimited, "rakuten bff rate limited (%d)", statusCode)
-	case statusCode == http.StatusBadRequest:
-		return shop.Errorf(shop.ErrInvalidInput, "rakuten bff bad request (%d): %s", statusCode, truncateBody(body))
-	case statusCode >= 500:
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff server error (%d): %s", statusCode, truncateBody(body))
+		return shop.Errorf(shop.ErrStoreError, "%s forbidden (%d)%s", source, status, suffix)
+	case status == http.StatusNotFound:
+		return shop.Errorf(shop.ErrNotFound, "%s not found (%d)%s", source, status, suffix)
+	case status == http.StatusConflict:
+		return shop.Errorf(shop.ErrCartChanged, "%s cart changed (%d)%s", source, status, suffix)
+	case status == http.StatusTooManyRequests:
+		return shop.Errorf(shop.ErrRateLimited, "%s rate limited (%d)%s", source, status, suffix)
+	case status == http.StatusBadRequest:
+		return shop.Errorf(shop.ErrInvalidInput, "%s bad request (%d)%s", source, status, suffix)
+	case status >= 500:
+		return shop.Errorf(shop.ErrStoreError, "%s server error (%d)%s", source, status, suffix)
 	default:
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff unexpected status (%d): %s", statusCode, truncateBody(body))
+		return shop.Errorf(shop.ErrStoreError, "%s unexpected status (%d)%s", source, status, suffix)
 	}
 }
 
@@ -240,32 +244,7 @@ func mapBFFFeatureError(featureKey string, bffErr *bffError, authed bool) *shop.
 			msg = bffErr.Detail
 		}
 	}
-	if msg == "" {
-		msg = "unknown feature error"
-	}
-
-	switch {
-	case bffErr.Code == http.StatusUnauthorized:
-		if authed {
-			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff %s auth expired (%d)", featureKey, bffErr.Code)
-		}
-		return shop.Errorf(shop.ErrAuthRequired, "rakuten bff %s auth required (%d)", featureKey, bffErr.Code)
-	case bffErr.Code == http.StatusForbidden:
-		if authed {
-			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff %s auth expired (%d)", featureKey, bffErr.Code)
-		}
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff %s forbidden (%d): %s", featureKey, bffErr.Code, msg)
-	case bffErr.Code == http.StatusNotFound:
-		return shop.Errorf(shop.ErrNotFound, "rakuten bff %s not found (%d): %s", featureKey, bffErr.Code, msg)
-	case bffErr.Code == http.StatusTooManyRequests:
-		return shop.Errorf(shop.ErrRateLimited, "rakuten bff %s rate limited (%d): %s", featureKey, bffErr.Code, msg)
-	case bffErr.Code == http.StatusBadRequest:
-		return shop.Errorf(shop.ErrInvalidInput, "rakuten bff %s bad request (%d): %s", featureKey, bffErr.Code, msg)
-	case bffErr.Code >= 500:
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff %s server error (%d): %s", featureKey, bffErr.Code, msg)
-	default:
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff %s error (%d): %s", featureKey, bffErr.Code, msg)
-	}
+	return mapHTTPStatusError(bffErr.Code, "rakuten bff "+featureKey, cmp.Or(msg, "unknown feature error"), authed)
 }
 
 func joinURL(base, path string) string {

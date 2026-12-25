@@ -2,6 +2,7 @@ package rakuten
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -70,14 +71,8 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 	if opts.Rating != nil && (*opts.Rating < 1 || *opts.Rating > 5) {
 		return nil, shop.Errorf(shop.ErrInvalidInput, "review rating filter must be between 1 and 5, got %d", *opts.Rating)
 	}
-	if opts.Page < 0 {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "page must be non-negative")
-	}
-	if opts.Page > maxReviewPage {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "page must not exceed %d", maxReviewPage)
-	}
-	if opts.PageSize < 0 {
-		return nil, shop.Errorf(shop.ErrInvalidInput, "pageSize must be non-negative")
+	if err := validatePagination(opts.Page, opts.PageSize, maxReviewPage); err != nil {
+		return nil, err
 	}
 
 	sortParam, err := mapReviewSort(opts.Sort)
@@ -85,10 +80,7 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 		return nil, err
 	}
 
-	page := opts.Page
-	if page == 0 {
-		page = 1
-	}
+	page := max(opts.Page, 1)
 	hits := clampPageSize(opts.PageSize, defaultReviewPageSize, maxReviewPageSize)
 
 	commonParams := map[string]any{
@@ -120,44 +112,30 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 		return nil, err
 	}
 
-	rating := buildReviewRating(data.Summary)
-
 	reviews := make([]shop.Review, 0, len(data.Reviews))
 	for i, r := range data.Reviews {
 		var imgs []shop.Image
 		for _, img := range r.Images {
-			u := strings.TrimSpace(img.URL)
-			if u == "" {
-				u = strings.TrimSpace(img.ThumbnailURL)
+			if u := cmp.Or(strings.TrimSpace(img.URL), strings.TrimSpace(img.ThumbnailURL)); u != "" {
+				imgs = append(imgs, shop.Image{
+					URL: u,
+					Alt: strings.TrimSpace(img.Title),
+				})
 			}
-			if u == "" {
-				continue
-			}
-			imgs = append(imgs, shop.Image{
-				URL: u,
-				Alt: strings.TrimSpace(img.Title),
-			})
 		}
 
 		var attrs map[string]any
-		if v := strings.TrimSpace(r.VariantInfo); v != "" {
-			if attrs == nil {
-				attrs = make(map[string]any)
+		setAttr := func(k, raw string) {
+			if v := strings.TrimSpace(raw); v != "" {
+				if attrs == nil {
+					attrs = make(map[string]any)
+				}
+				attrs[k] = v
 			}
-			attrs["variantInfo"] = v
 		}
-		if v := strings.TrimSpace(r.ShopReply); v != "" {
-			if attrs == nil {
-				attrs = make(map[string]any)
-			}
-			attrs["shopReply"] = v
-		}
-		if v := strings.TrimSpace(r.AgeDisplay); v != "" {
-			if attrs == nil {
-				attrs = make(map[string]any)
-			}
-			attrs["ageDisplay"] = v
-		}
+		setAttr("variantInfo", r.VariantInfo)
+		setAttr("shopReply", r.ShopReply)
+		setAttr("ageDisplay", r.AgeDisplay)
 
 		reviews = append(reviews, shop.Review{
 			ID:         fmt.Sprintf("%d:%d:%d", ref.ShopID, ref.ItemID, (page-1)*hits+i+1),
@@ -183,7 +161,7 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 	}
 
 	return &shop.ReviewsResult{
-		Rating:  rating,
+		Rating:  buildReviewRating(data.Summary),
 		Reviews: reviews,
 		Page:    page,
 		HasMore: hasMore,
@@ -209,8 +187,7 @@ func buildReviewRating(summary reviewListSummary) shop.Rating {
 	}
 
 	var counts [6]int64
-	var evalTotal int64
-	var weighted int64
+	var evalTotal, weighted int64
 	for _, et := range summary.EvaluationTotals {
 		if et.EvaluationNumber < 1 || et.EvaluationNumber > 5 || et.Count <= 0 {
 			continue
@@ -246,31 +223,14 @@ func parseUserEvaluation(raw json.RawMessage) int {
 		return 0
 	}
 
-	var f float64
-	var ok bool
-
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err == nil {
-		s = strings.TrimSpace(s)
-		if parsed, err := strconv.ParseFloat(s, 64); err == nil {
-			f = parsed
-			ok = true
-		}
-	} else if err := json.Unmarshal(trimmed, &f); err == nil {
-		ok = true
+		trimmed = []byte(strings.TrimSpace(s))
 	}
-
-	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+	f, err := strconv.ParseFloat(string(trimmed), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
 
-	rounded := int(math.Round(f))
-	if rounded < 0 {
-		return 0
-	}
-	if rounded > 5 {
-		return 5
-	}
-
-	return rounded
+	return int(math.Round(min(max(f, 0), 5)))
 }

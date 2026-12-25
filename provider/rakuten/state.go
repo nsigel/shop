@@ -6,10 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/saucesteals/shop"
 	"github.com/saucesteals/shop/internal/config"
@@ -59,7 +58,6 @@ func (s *Store) saveCheckout(state *checkoutState) error {
 	if err != nil {
 		return shop.Errorf(shop.ErrInternal, "marshal checkout state: %v", err)
 	}
-
 	if err := config.SaveState(s.configDir, s.handle, nsCheckouts, state.CheckoutID, data); err != nil {
 		return shop.Errorf(shop.ErrConfigError, "save checkout: %v", err)
 	}
@@ -101,7 +99,6 @@ func (s *Store) saveOrder(order *shop.Order, checkoutID string, orderNumbers []s
 		OrderNumbers: orderNumbers,
 		PlacedAt:     order.PlacedAt,
 	}
-
 	if order.Total.Currency != "" {
 		total := order.Total
 		state.Total = &total
@@ -111,7 +108,6 @@ func (s *Store) saveOrder(order *shop.Order, checkoutID string, orderNumbers []s
 	if err != nil {
 		return shop.Errorf(shop.ErrInternal, "marshal order state: %v", err)
 	}
-
 	if err := config.SaveState(s.configDir, s.handle, nsOrders, order.OrderID, data); err != nil {
 		return shop.Errorf(shop.ErrConfigError, "save order: %v", err)
 	}
@@ -133,39 +129,33 @@ func computeCartHash(entries []shop.CartEntry) string {
 		tuples = append(tuples, fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", shopID, itemID, variantID, entry.Quantity, price))
 	}
 
-	sort.Strings(tuples)
+	slices.Sort(tuples)
 	sum := sha256.Sum256([]byte(strings.Join(tuples, "\n")))
 
 	return hex.EncodeToString(sum[:])
 }
 
 func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) {
+	if ref, err := parseItemID(strings.TrimSpace(entry.Product.ID)); err == nil {
+		shopID = strconv.FormatInt(ref.ShopID, 10)
+		itemID = strconv.FormatInt(ref.ItemID, 10)
+		variantID = ref.VariantID
+	}
+
 	if attrs := entry.Product.Attributes; attrs != nil {
-		if v, ok := attrs["shopId"]; ok {
-			shopID = formatAnyID(v)
+		if shopID == "" || shopID == "0" {
+			shopID = formatAnyID(attrs["shopId"])
 		}
-		if v, ok := attrs["itemId"]; ok {
-			itemID = formatAnyID(v)
+		if itemID == "" || itemID == "0" {
+			itemID = formatAnyID(attrs["itemId"])
 		}
-		if v, ok := attrs["variantId"]; ok {
-			variantID = strings.TrimSpace(formatAnyID(v))
+		if variantID == "" {
+			variantID = formatAnyID(attrs["variantId"])
 		}
 	}
 
-	if (shopID == "" || shopID == "0") || (itemID == "" || itemID == "0") || variantID == "" {
-		if ref, err := parseItemID(strings.TrimSpace(entry.Product.ID)); err == nil {
-			if shopID == "" || shopID == "0" {
-				shopID = strconv.FormatInt(ref.ShopID, 10)
-			}
-			if itemID == "" || itemID == "0" {
-				itemID = strconv.FormatInt(ref.ItemID, 10)
-			}
-			if variantID == "" {
-				variantID = ref.VariantID
-			}
-		} else if itemID == "" || itemID == "0" {
-			itemID = strings.TrimSpace(entry.Product.ID)
-		}
+	if itemID == "" || itemID == "0" {
+		itemID = strings.TrimSpace(entry.Product.ID)
 	}
 
 	return shopID, itemID, variantID
@@ -173,35 +163,25 @@ func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) 
 
 func formatAnyID(v any) string {
 	switch x := v.(type) {
+	case nil:
+		return ""
 	case string:
 		return strings.TrimSpace(x)
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
 	case float64:
 		return strconv.FormatInt(int64(x), 10)
-	case json.Number:
-		return strings.TrimSpace(x.String())
 	default:
-		if v == nil {
-			return ""
-		}
-		return strings.TrimSpace(fmt.Sprint(v))
+		return strings.TrimSpace(fmt.Sprint(x))
 	}
 }
 
-func generateCheckoutID(cartHash string, now time.Time) string {
+func generateCheckoutID(cartHash string) string {
 	var salt [16]byte
+	_, _ = rand.Read(salt[:])
+
 	h := sha256.New()
 	_, _ = h.Write([]byte(cartHash))
 	_, _ = h.Write([]byte{0})
-	if _, err := rand.Read(salt[:]); err == nil {
-		_, _ = h.Write(salt[:])
-	} else {
-		_, _ = h.Write([]byte(strconv.FormatInt(now.UnixNano(), 10)))
-	}
-	sum := h.Sum(nil)
+	_, _ = h.Write(salt[:])
 
-	return "rk_" + hex.EncodeToString(sum[:12])
+	return "rk_" + hex.EncodeToString(h.Sum(nil)[:12])
 }
