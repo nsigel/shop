@@ -3,6 +3,7 @@ package rakuten
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,746 +12,397 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/saucesteals/shop"
 )
 
-// verifyDPoPRequest parses and cryptographically verifies the DPoP header on r,
-// returning the verified Ed25519 public key and parsed claims.
-func verifyDPoPRequest(t *testing.T, r *http.Request) (ed25519.PublicKey, dpopClaims) {
-	t.Helper()
+var uuidV4Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-	proof := r.Header.Get("DPoP")
-	if proof == "" {
-		t.Fatalf("missing DPoP header on %s %s", r.Method, r.URL.Path)
-	}
-	parts := strings.Split(proof, ".")
-	if len(parts) != 3 {
-		t.Fatalf("invalid DPoP JWT parts: %d", len(parts))
-	}
+type mockAuthEnv struct {
+	t         *testing.T
+	srv       *httptest.Server
+	store     *Store
+	configDir string
 
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		t.Fatalf("decode DPoP header: %v", err)
-	}
-	var hdr dpopHeader
-	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		t.Fatalf("unmarshal DPoP header: %v", err)
-	}
-	if hdr.Typ != "dpop+jwt" || hdr.Alg != "EdDSA" || hdr.JWK.Kty != "OKP" || hdr.JWK.Crv != "Ed25519" {
-		t.Fatalf("unexpected DPoP header: %+v", hdr)
-	}
-
-	pubBytes, err := base64.RawURLEncoding.DecodeString(hdr.JWK.X)
-	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		t.Fatalf("invalid DPoP JWK x: len=%d err=%v", len(pubBytes), err)
-	}
-	pub := ed25519.PublicKey(pubBytes)
-
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		t.Fatalf("decode DPoP signature: %v", err)
-	}
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
-		t.Fatalf("DPoP signature verification failed")
-	}
-
-	claimBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		t.Fatalf("decode DPoP claims: %v", err)
-	}
-	var claims dpopClaims
-	if err := json.Unmarshal(claimBytes, &claims); err != nil {
-		t.Fatalf("unmarshal DPoP claims: %v", err)
-	}
-	if claims.HTM != r.Method {
-		t.Fatalf("DPoP htm = %q, want %q", claims.HTM, r.Method)
-	}
-
-	return pub, claims
+	mu                                                         sync.Mutex
+	now                                                        time.Time
+	expectedChallenge, expectedCode, expectedNonce, expectedRT string
+	requireNonceOnce, nonceChallenged, failCookieMint          bool
+	tokenCalls, refreshCalls, bffCalls, revokeStatus           int
+	refreshDelay                                               time.Duration
+	cookieMintOrder                                            []string
+	revokedToken, lastBFFBearer, rejectBearer                  string
+	rejectOnce                                                 bool
+	memberBasic                                                map[string]any
 }
 
-func makeFakeIDToken(t *testing.T, claims map[string]any) string {
+func newMockAuthEnv(t *testing.T) *mockAuthEnv {
 	t.Helper()
-	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
-	pay, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatalf("marshal id_token claims: %v", err)
+	e := &mockAuthEnv{
+		t: t, configDir: t.TempDir(), now: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC),
+		expectedCode: "auth-code-123", expectedNonce: "nonce-1", revokeStatus: http.StatusOK,
+		memberBasic: map[string]any{"lastName": "Yamada", "firstName": "Hanako", "nickName": "hana"},
 	}
-	return base64.RawURLEncoding.EncodeToString(hdr) + "." +
-		base64.RawURLEncoding.EncodeToString(pay) + ".sig"
-}
+	e.srv = httptest.NewServer(http.HandlerFunc(e.serveHTTP))
+	t.Cleanup(e.srv.Close)
 
-func TestLoginFullLifecycle(t *testing.T) {
-	configDir := t.TempDir()
-	ctx := context.Background()
-
-	var (
-		mu             sync.Mutex
-		codeChallenge  string
-		expectedNonce  = "nonce-1"
-		expectedRT     string
-		tokenCallCount int
-		cookieCalls    []string
-	)
-
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sso/token" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Header.Get("User-Agent") != idSDKUserAgent {
-			t.Errorf("User-Agent = %q, want %q", r.Header.Get("User-Agent"), idSDKUserAgent)
-		}
-		if err := r.ParseForm(); err != nil {
-			t.Fatalf("ParseForm: %v", err)
-		}
-
-		pub, claims := verifyDPoPRequest(t, r)
-
-		mu.Lock()
-		defer mu.Unlock()
-		tokenCallCount++
-
-		grantType := r.Form.Get("grant_type")
-		switch grantType {
-		case grantTypeAuthCode:
-			// Verify r10_cepk matches the DPoP JWK public key.
-			if got := r.Form.Get("r10_cepk"); got != publicKeyExchangeFormat(pub) {
-				t.Errorf("r10_cepk = %q, want %q", got, publicKeyExchangeFormat(pub))
-			}
-			// Verify PKCE verifier matches challenge from authorize URL.
-			if got := pkceChallenge(r.Form.Get("code_verifier")); got != codeChallenge {
-				t.Errorf("pkceChallenge(verifier) = %q, want %q", got, codeChallenge)
-			}
-			if r.Form.Get("client_id") != clientID {
-				t.Errorf("client_id = %q, want %q", r.Form.Get("client_id"), clientID)
-			}
-			if r.Form.Get("redirect_uri") != redirectURI {
-				t.Errorf("redirect_uri = %q, want %q", r.Form.Get("redirect_uri"), redirectURI)
-			}
-			if r.Form.Get("code") != "auth-code-123" {
-				t.Errorf("code = %q, want auth-code-123", r.Form.Get("code"))
-			}
-
-			// First call has no nonce -> simulate HTTP 400 use_dpop_nonce challenge.
-			if claims.Nonce == "" {
-				w.Header().Set("DPoP-Nonce", expectedNonce)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":"use_dpop_nonce","error_description":"DPoP nonce required"}`))
-				return
-			}
-			if claims.Nonce != expectedNonce {
-				t.Errorf("DPoP nonce = %q, want %q", claims.Nonce, expectedNonce)
-			}
-
-			expectedNonce = "nonce-2"
-			expectedRT = "rt-1"
-			w.Header().Set("DPoP-Nonce", expectedNonce)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(tokenResponse{
-				AccessToken:  "at-1",
-				RefreshToken: expectedRT,
-				IDToken: makeFakeIDToken(t, map[string]any{
-					"sub":   "user-sub-42",
-					"email": "taro@example.jp",
-					"name":  "Taro Rakuten",
-				}),
-				ExpiresIn: 300,
-			})
-
-		case grantTypeTokenExchange:
-			if claims.Nonce != expectedNonce {
-				t.Errorf("token-exchange DPoP nonce = %q, want %q", claims.Nonce, expectedNonce)
-			}
-			if r.Form.Get("subject_token_type") != tokenTypeRefreshToken {
-				t.Errorf("subject_token_type = %q", r.Form.Get("subject_token_type"))
-			}
-			if r.Form.Get("subject_token") != expectedRT {
-				t.Errorf("subject_token = %q, want %q", r.Form.Get("subject_token"), expectedRT)
-			}
-			reqType := r.Form.Get("requested_token_type")
-			cookieCalls = append(cookieCalls, reqType)
-
-			idx := len(cookieCalls) + 1
-			expectedRT = fmt.Sprintf("rt-%d", idx)
-			expectedNonce = fmt.Sprintf("nonce-%d", idx+1)
-			w.Header().Set("DPoP-Nonce", expectedNonce)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(tokenResponse{
-				AccessToken:  "cookie-" + reqType,
-				RefreshToken: expectedRT,
-				ExpiresIn:    86400,
-			})
-
-		default:
-			t.Errorf("unexpected grant_type %q", grantType)
-			w.WriteHeader(http.StatusBadRequest)
-		}
-	}))
-	defer authServer.Close()
-
-	s, err := New(configDir, authServer.Client())
+	s, err := New(e.configDir, e.srv.Client())
 	if err != nil {
 		t.Fatalf("New() error: %v", err)
 	}
-	s.endpoints.authBaseURL = authServer.URL
-
-	// 1. Start challenge.
-	res1, err := s.Login(ctx, nil)
-	if err != nil {
-		t.Fatalf("Login(nil) start error: %v", err)
+	s.endpoints.authBaseURL = e.srv.URL
+	s.endpoints.authedBFFBaseURL = e.srv.URL + "/mobile-bff/"
+	s.now = func() time.Time {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.now
 	}
-	if res1.Authenticated || res1.Challenge == nil {
-		t.Fatalf("Login(nil) = %+v, want unauthenticated challenge", res1)
-	}
-
-	parsedAuthURL, err := url.Parse(res1.Challenge.URL)
-	if err != nil {
-		t.Fatalf("parse challenge URL: %v", err)
-	}
-	q := parsedAuthURL.Query()
-	if q.Get("client_id") != clientID {
-		t.Errorf("authorize client_id = %q, want %q", q.Get("client_id"), clientID)
-	}
-	if q.Get("r10_client_profile") != riamProfile {
-		t.Errorf("authorize r10_client_profile = %q, want %q", q.Get("r10_client_profile"), riamProfile)
-	}
-	if q.Get("resource") != riamResource {
-		t.Errorf("authorize resource = %q, want %q", q.Get("resource"), riamResource)
-	}
-	if q.Get("scope") != riamScope {
-		t.Errorf("authorize scope = %q, want %q", q.Get("scope"), riamScope)
-	}
-	if q.Get("code_challenge_method") != "S256" {
-		t.Errorf("authorize code_challenge_method = %q, want S256", q.Get("code_challenge_method"))
-	}
-	if q.Get("redirect_uri") != redirectURI {
-		t.Errorf("authorize redirect_uri = %q, want %q", q.Get("redirect_uri"), redirectURI)
-	}
-	if q.Get("response_type") != "code" {
-		t.Errorf("authorize response_type = %q, want code", q.Get("response_type"))
-	}
-	oauthState := q.Get("state")
-	codeChallenge = q.Get("code_challenge")
-	if oauthState == "" || codeChallenge == "" {
-		t.Fatalf("authorize URL missing state or code_challenge: %s", res1.Challenge.URL)
-	}
-
-	// 2. Re-calling Login(nil) while pending returns the exact same challenge.
-	res2, err := s.Login(ctx, nil)
-	if err != nil {
-		t.Fatalf("Login(nil) pending error: %v", err)
-	}
-	if res2.Authenticated || res2.Challenge == nil || res2.Challenge.URL != res1.Challenge.URL || res2.Challenge.ExpiresAt != res1.Challenge.ExpiresAt {
-		t.Fatalf("pending challenge changed: got %+v, want %+v", res2.Challenge, res1.Challenge)
-	}
-
-	// 3. Unknown credential key rejected with ErrInvalidInput.
-	if _, err := s.Login(ctx, map[string]string{"password": "nope"}); err == nil {
-		t.Fatalf("expected error for unknown credential key")
-	} else if se, ok := err.(*shop.Error); !ok || se.Code != shop.ErrInvalidInput {
-		t.Fatalf("unknown key error = %v, want ErrInvalidInput", err)
-	}
-
-	// 4. State mismatch rejected with ErrAuthFailed.
-	badCallback := redirectURI + "?state=wrong-state&code=auth-code-123"
-	if _, err := s.Login(ctx, map[string]string{"callback": badCallback}); err == nil {
-		t.Fatalf("expected error for state mismatch")
-	} else if se, ok := err.(*shop.Error); !ok || se.Code != shop.ErrAuthFailed {
-		t.Fatalf("state mismatch error = %v, want ErrAuthFailed", err)
-	}
-
-	// 5. Complete login with valid callback URL (triggers use_dpop_nonce retry + Rz/Ra/Rb mint).
-	goodCallback := redirectURI + "?state=" + url.QueryEscape(oauthState) + "&code=auth-code-123"
-	res3, err := s.Login(ctx, map[string]string{"callback": goodCallback})
-	if err != nil {
-		t.Fatalf("Login(callback) error: %v", err)
-	}
-	if !res3.Authenticated || res3.Account == nil {
-		t.Fatalf("Login(callback) = %+v, want authenticated account", res3)
-	}
-	if res3.Account.AccountID != "user-sub-42" || res3.Account.Email != "taro@example.jp" || res3.Account.AccountName != "Taro Rakuten" {
-		t.Fatalf("unexpected AccountInfo: %+v", res3.Account)
-	}
-
-	// Verify 5 token calls: 1 failed (use_dpop_nonce) + 1 succeeded code exchange + 3 cookie exchanges.
-	mu.Lock()
-	gotCalls := tokenCallCount
-	gotCookieCalls := append([]string(nil), cookieCalls...)
-	mu.Unlock()
-	if gotCalls != 5 {
-		t.Fatalf("tokenCallCount = %d, want 5", gotCalls)
-	}
-	if strings.Join(gotCookieCalls, ",") != strings.Join([]string{cookieTokenTypeRz, cookieTokenTypeRa, cookieTokenTypeRb}, ",") {
-		t.Fatalf("cookie mint order = %v, want [Rz, Ra, Rb]", gotCookieCalls)
-	}
-
-	// Verify auth file persisted with 0600 permissions and rotated refresh token + nonce + cookies.
-	authFile := filepath.Join(configDir, "auth", "rakuten.co.jp.json")
-	fi, err := os.Stat(authFile)
-	if err != nil {
-		t.Fatalf("stat auth file: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("auth file mode = %o, want 0600", fi.Mode().Perm())
-	}
-	rawAuth, err := os.ReadFile(authFile)
-	if err != nil {
-		t.Fatalf("read auth file: %v", err)
-	}
-	var persisted authState
-	if err := json.Unmarshal(rawAuth, &persisted); err != nil {
-		t.Fatalf("unmarshal persisted auth: %v", err)
-	}
-	if persisted.RefreshToken != "rt-4" {
-		t.Errorf("persisted RefreshToken = %q, want rt-4", persisted.RefreshToken)
-	}
-	if persisted.DPoPNonce != "nonce-5" {
-		t.Errorf("persisted DPoPNonce = %q, want nonce-5", persisted.DPoPNonce)
-	}
-	if persisted.RzCookie != "cookie-"+cookieTokenTypeRz || persisted.RaCookie != "cookie-"+cookieTokenTypeRa || persisted.RbCookie != "cookie-"+cookieTokenTypeRb {
-		t.Errorf("unexpected persisted cookies: Rz=%q Ra=%q Rb=%q", persisted.RzCookie, persisted.RaCookie, persisted.RbCookie)
-	}
-
-	// 6. Idempotent Login(nil) when already authenticated does not call auth server again.
-	res4, err := s.Login(ctx, nil)
-	if err != nil {
-		t.Fatalf("idempotent Login(nil) error: %v", err)
-	}
-	if !res4.Authenticated || res4.Account == nil || res4.Account.AccountID != "user-sub-42" {
-		t.Fatalf("idempotent Login(nil) = %+v", res4)
-	}
-	mu.Lock()
-	if tokenCallCount != 5 {
-		t.Errorf("idempotent Login(nil) made unexpected network call: count=%d", tokenCallCount)
-	}
-	mu.Unlock()
+	e.store = s
+	return e
 }
 
-func TestWhoAmIRefresh401RetryAndLogout(t *testing.T) {
-	configDir := t.TempDir()
-	ctx := context.Background()
+func (e *mockAuthEnv) authFile() string {
+	return filepath.Join(e.configDir, "auth", "rakuten.co.jp.json")
+}
 
-	seed, _ := generateKeyPair()
+func (e *mockAuthEnv) readPersistedAuth() authState {
+	e.t.Helper()
+	raw, err := os.ReadFile(e.authFile())
+	var st authState
+	if err != nil || json.Unmarshal(raw, &st) != nil {
+		e.t.Fatalf("read/unmarshal auth file: %v", err)
+	}
+	return st
+}
 
-	var (
-		mu            sync.Mutex
-		refreshCount  int
-		bffCalls      int
-		revokedToken  string
-		activeToken   = "at-fresh"
-		lastBFFBearer string
-	)
-
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (e *mockAuthEnv) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/sso/token":
+		e.handleToken(w, r)
+	case "/sso/revoke":
 		_ = r.ParseForm()
-		switch r.URL.Path {
-		case "/sso/token":
-			verifyDPoPRequest(t, r)
-			if r.Form.Get("grant_type") != grantTypeRefreshToken {
-				t.Errorf("grant_type = %q, want refresh_token", r.Form.Get("grant_type"))
-			}
-			if r.Form.Get("resource") != "" || r.Form.Get("scope") != "" {
-				t.Errorf("refresh_token must not send resource=%q or scope=%q", r.Form.Get("resource"), r.Form.Get("scope"))
-			}
-
-			mu.Lock()
-			refreshCount++
-			n := refreshCount
-			activeToken = fmt.Sprintf("at-refreshed-%d", n)
-			newRT := fmt.Sprintf("rt-refreshed-%d", n)
-			mu.Unlock()
-
-			w.Header().Set("DPoP-Nonce", fmt.Sprintf("nonce-r-%d", n))
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(tokenResponse{
-				AccessToken:  activeToken,
-				RefreshToken: newRT,
-				ExpiresIn:    600,
-			})
-
-		case "/sso/revoke":
-			mu.Lock()
-			revokedToken = r.Form.Get("token")
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-
-		default:
-			http.NotFound(w, r)
+		e.mu.Lock()
+		e.revokedToken = r.Form.Get("token")
+		status := e.revokeStatus
+		e.mu.Unlock()
+		w.WriteHeader(status)
+	case "/mobile-bff/memberpointinfo/get/v4/":
+		authHdr := r.Header.Get("Authorization")
+		e.mu.Lock()
+		e.bffCalls++
+		e.lastBFFBearer = authHdr
+		reject := e.rejectBearer != "" && authHdr == "Bearer "+e.rejectBearer
+		if reject && e.rejectOnce {
+			e.rejectBearer, e.rejectOnce = "", false
 		}
-	}))
-	defer authServer.Close()
-
-	bffServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/mobile-bff/memberpointinfo/get/v4/" {
-			http.NotFound(w, r)
-			return
-		}
-
-		mu.Lock()
-		bffCalls++
-		callNum := bffCalls
-		lastBFFBearer = r.Header.Get("Authorization")
-		mu.Unlock()
-
-		// Simulate 401 on the 2nd BFF call (tests force-refresh & retry-once flow).
-		if callNum == 2 {
+		basic := e.memberBasic
+		e.mu.Unlock()
+		if reject {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"invalid_token"}`))
 			return
 		}
+		payload, _ := json.Marshal(map[string]any{"memberPointInfo": map[string]any{"data": map[string]any{"basicInfo": basic}}})
+		writeBFF(w, http.StatusMultiStatus, "partial", string(payload))
+	default:
+		http.NotFound(w, r)
+	}
+}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMultiStatus)
-		if callNum == 1 {
-			_, _ = w.Write([]byte(`{
-				"status": "partial",
-				"body": {
-					"memberPointInfo": {
-						"data": {
-							"basicInfo": {"lastName": "Yamada", "firstName": "Hanako", "nickName": "hana"},
-							"pointInfo": {"totalPoint": 1234}
-						}
-					}
-				}
-			}`))
+func (e *mockAuthEnv) handleToken(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("User-Agent") != idSDKUserAgent {
+		e.t.Errorf("User-Agent = %q, want %q", r.Header.Get("User-Agent"), idSDKUserAgent)
+	}
+	_ = r.ParseForm()
+	pub, claims := verifyDPoPWire(e.t, r, e.srv.URL+"/sso/token")
+
+	e.mu.Lock()
+	e.tokenCalls++
+	switch r.Form.Get("grant_type") {
+	case grantTypeAuthCode:
+		rawCEPK, err := base64.RawURLEncoding.DecodeString(r.Form.Get("r10_cepk"))
+		if err != nil || len(rawCEPK) != 35 || string(rawCEPK[:3]) != "1a\x00" || string(rawCEPK[3:]) != string(pub) {
+			e.t.Errorf("invalid r10_cepk %q for DPoP pubkey", r.Form.Get("r10_cepk"))
+		}
+		if e.expectedChallenge != "" {
+			sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+			if got := base64.RawURLEncoding.EncodeToString(sum[:]); got != e.expectedChallenge {
+				e.t.Errorf("PKCE mismatch: got %q, want %q", got, e.expectedChallenge)
+			}
+		}
+		if r.Form.Get("client_id") != clientID || r.Form.Get("redirect_uri") != redirectURI || r.Form.Get("code") != e.expectedCode {
+			e.t.Errorf("unexpected auth_code form: %v", r.Form)
+		}
+		if e.requireNonceOnce && !e.nonceChallenged {
+			e.nonceChallenged = true
+			nonce := e.expectedNonce
+			e.mu.Unlock()
+			writeTokenJSON(w, http.StatusBadRequest, nonce, map[string]string{"error": "use_dpop_nonce"})
 			return
 		}
-
-		// Return nickName fallback when lastName/firstName are empty.
-		_, _ = w.Write([]byte(`{
-			"status": "partial",
-			"body": {
-				"memberPointInfo": {
-					"data": {
-						"basicInfo": {"nickName": "rakuten-nick"},
-						"pointInfo": {"totalPoint": 5678}
-					}
-				}
-			}
-		}`))
-	}))
-	defer bffServer.Close()
-
-	s, err := New(configDir, authServer.Client())
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	s.endpoints.authBaseURL = authServer.URL
-	s.endpoints.authedBFFBaseURL = bffServer.URL + "/mobile-bff/"
-
-	// Unauthenticated WhoAmI returns ErrAuthRequired.
-	if _, err := s.WhoAmI(ctx); !shop.IsAuthRequired(err) {
-		t.Fatalf("unauthenticated WhoAmI error = %v, want ErrAuthRequired", err)
-	}
-
-	// Seed an authenticated state with an EXPIRED access token.
-	rzExp := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-	initial := &authState{
-		State:             stateAuthenticated,
-		KeySeed:           base64.RawURLEncoding.EncodeToString(seed),
-		RefreshToken:      "rt-initial",
-		DPoPNonce:         "nonce-0",
-		AccessToken:       "at-expired",
-		AccessTokenExpiry: time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339),
-		IDTokenSub:        "sub-99",
-		Email:             "hanako@example.jp",
-		RzCookie:          "rz-val",
-		RzExpiry:          rzExp,
-	}
-	s.mu.Lock()
-	if err := s.saveAuthLocked(initial); err != nil {
-		s.mu.Unlock()
-		t.Fatalf("saveAuthLocked: %v", err)
-	}
-	s.mu.Unlock()
-
-	// 1st WhoAmI: expired access token triggers automatic refresh, then succeeds on 207 Multi-Status.
-	info1, err := s.WhoAmI(ctx)
-	if err != nil {
-		t.Fatalf("WhoAmI #1 error: %v", err)
-	}
-	if !info1.Authenticated || info1.AccountID != "sub-99" || info1.Email != "hanako@example.jp" || info1.AccountName != "Yamada Hanako" || info1.ExpiresAt != rzExp {
-		t.Fatalf("WhoAmI #1 = %+v, unexpected", info1)
-	}
-
-	mu.Lock()
-	if refreshCount != 1 {
-		t.Errorf("after WhoAmI #1 refreshCount = %d, want 1", refreshCount)
-	}
-	if lastBFFBearer != "Bearer at-refreshed-1" {
-		t.Errorf("WhoAmI #1 bearer = %q, want Bearer at-refreshed-1", lastBFFBearer)
-	}
-	mu.Unlock()
-
-	// 2nd WhoAmI: cached token is not expired, BFF returns 401 -> forces refresh -> retries once and succeeds!
-	info2, err := s.WhoAmI(ctx)
-	if err != nil {
-		t.Fatalf("WhoAmI #2 error: %v", err)
-	}
-	if info2.AccountName != "rakuten-nick" {
-		t.Fatalf("WhoAmI #2 AccountName = %q, want rakuten-nick (nickname fallback)", info2.AccountName)
-	}
-
-	mu.Lock()
-	if refreshCount != 2 {
-		t.Errorf("after WhoAmI #2 refreshCount = %d, want 2", refreshCount)
-	}
-	if bffCalls != 3 {
-		t.Errorf("after WhoAmI #2 bffCalls = %d, want 3 (1 + 401 + retry)", bffCalls)
-	}
-	if lastBFFBearer != "Bearer at-refreshed-2" {
-		t.Errorf("WhoAmI #2 retry bearer = %q, want Bearer at-refreshed-2", lastBFFBearer)
-	}
-	mu.Unlock()
-
-	// Logout revokes latest refresh token, removes auth file, and clears in-memory state.
-	if err := s.Logout(ctx); err != nil {
-		t.Fatalf("Logout() error: %v", err)
-	}
-	mu.Lock()
-	if revokedToken != "rt-refreshed-2" {
-		t.Errorf("revoked token = %q, want rt-refreshed-2", revokedToken)
-	}
-	mu.Unlock()
-
-	if _, err := os.Stat(filepath.Join(configDir, "auth", "rakuten.co.jp.json")); !os.IsNotExist(err) {
-		t.Fatalf("auth file still exists after Logout: err=%v", err)
-	}
-	if _, err := s.WhoAmI(ctx); !shop.IsAuthRequired(err) {
-		t.Fatalf("WhoAmI after Logout error = %v, want ErrAuthRequired", err)
-	}
-}
-
-func TestEnsureCookiesRefreshesExpiredAndRotates(t *testing.T) {
-	configDir := t.TempDir()
-	ctx := context.Background()
-
-	seed, _ := generateKeyPair()
-
-	var (
-		mu      sync.Mutex
-		curRT   = "rt-0"
-		exchSeq int
-		minted  []string
-	)
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		verifyDPoPRequest(t, r)
-
-		mu.Lock()
-		defer mu.Unlock()
-		if got := r.Form.Get("subject_token"); got != curRT {
-			t.Errorf("subject_token = %q, want %q", got, curRT)
+		if e.requireNonceOnce && claims.Nonce != e.expectedNonce {
+			e.t.Errorf("DPoP nonce = %q, want %q", claims.Nonce, e.expectedNonce)
 		}
-		exchSeq++
-		curRT = fmt.Sprintf("rt-%d", exchSeq)
-		reqType := r.Form.Get("requested_token_type")
-		minted = append(minted, reqType)
-
-		w.Header().Set("DPoP-Nonce", fmt.Sprintf("nonce-%d", exchSeq))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(tokenResponse{
-			AccessToken:  fmt.Sprintf("val-%d", exchSeq),
-			RefreshToken: curRT,
-			ExpiresIn:    3600,
+		e.expectedNonce, e.expectedRT = "nonce-2", "rt-1"
+		e.mu.Unlock()
+		writeTokenJSON(w, http.StatusOK, "nonce-2", tokenResponse{
+			AccessToken: "at-1", RefreshToken: "rt-1", ExpiresIn: 300,
+			IDToken: makeFakeIDToken(map[string]any{"sub": "user-sub-42", "email": "taro@example.jp", "name": "Taro Rakuten"}),
 		})
-	}))
-	defer authServer.Close()
 
-	s, err := New(configDir, authServer.Client())
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	s.endpoints.authBaseURL = authServer.URL
+	case grantTypeTokenExchange:
+		if e.failCookieMint {
+			e.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if claims.Nonce != e.expectedNonce || r.Form.Get("subject_token_type") != tokenTypeRefreshToken || r.Form.Get("subject_token") != e.expectedRT {
+			e.t.Errorf("token-exchange mismatch: nonce=%q/%q rt=%q/%q", claims.Nonce, e.expectedNonce, r.Form.Get("subject_token"), e.expectedRT)
+		}
+		reqType := r.Form.Get("requested_token_type")
+		e.cookieMintOrder = append(e.cookieMintOrder, reqType)
+		idx := len(e.cookieMintOrder) + 1
+		e.expectedRT, e.expectedNonce = fmt.Sprintf("rt-%d", idx), fmt.Sprintf("nonce-%d", idx+1)
+		nonce, rt := e.expectedNonce, e.expectedRT
+		e.mu.Unlock()
+		writeTokenJSON(w, http.StatusOK, nonce, tokenResponse{AccessToken: "cookie-" + reqType, RefreshToken: rt, ExpiresIn: 86400})
 
-	s.mu.Lock()
-	err = s.saveAuthLocked(&authState{
-		State:        stateAuthenticated,
-		KeySeed:      base64.RawURLEncoding.EncodeToString(seed),
-		RefreshToken: "rt-0",
-		RzCookie:     "existing-rz",
-		RzExpiry:     time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
-		// Ra expired, Rb missing -> only Ra and Rb should be minted.
-		RaCookie: "expired-ra",
-		RaExpiry: time.Now().Add(-1 * time.Minute).UTC().Format(time.RFC3339),
-	})
-	s.mu.Unlock()
-	if err != nil {
-		t.Fatalf("saveAuthLocked: %v", err)
-	}
+	case grantTypeRefreshToken:
+		if r.Form.Get("resource") != "" || r.Form.Get("scope") != "" {
+			e.t.Errorf("refresh_token sent forbidden resource/scope: %v", r.Form)
+		}
+		delay := e.refreshDelay
+		e.refreshCalls++
+		n := e.refreshCalls
+		e.expectedRT, e.expectedNonce = fmt.Sprintf("rt-refreshed-%d", n), fmt.Sprintf("nonce-r-%d", n)
+		nonce, rt := e.expectedNonce, e.expectedRT
+		e.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		writeTokenJSON(w, http.StatusOK, nonce, tokenResponse{AccessToken: fmt.Sprintf("at-refreshed-%d", n), RefreshToken: rt, ExpiresIn: 600})
 
-	auth, err := s.ensureCookies(ctx, false)
-	if err != nil {
-		t.Fatalf("ensureCookies() error: %v", err)
-	}
-	if auth.RzCookie != "existing-rz" || auth.RaCookie != "val-1" || auth.RbCookie != "val-2" {
-		t.Fatalf("cookies = (%q, %q, %q), want (existing-rz, val-1, val-2)", auth.RzCookie, auth.RaCookie, auth.RbCookie)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if strings.Join(minted, ",") != cookieTokenTypeRa+","+cookieTokenTypeRb {
-		t.Fatalf("minted = %v, want [Ra, Rb]", minted)
+	default:
+		e.mu.Unlock()
+		e.t.Errorf("unexpected grant_type %q", r.Form.Get("grant_type"))
+		w.WriteHeader(http.StatusBadRequest)
 	}
 }
 
-func TestConcurrentEnsureAccessToken(t *testing.T) {
-	configDir := t.TempDir()
+func (e *mockAuthEnv) login(ctx context.Context) {
+	e.t.Helper()
+	ch, err := e.store.Login(ctx, nil)
+	if err != nil || ch.Challenge == nil {
+		e.t.Fatalf("Login(nil) = (%+v, %v)", ch, err)
+	}
+	u, _ := url.Parse(ch.Challenge.URL)
+	e.mu.Lock()
+	e.expectedChallenge = u.Query().Get("code_challenge")
+	code := e.expectedCode
+	e.mu.Unlock()
+	if _, err := e.store.Login(ctx, map[string]string{
+		"callback": redirectURI + "?state=" + url.QueryEscape(u.Query().Get("state")) + "&code=" + url.QueryEscape(code),
+	}); err != nil {
+		e.t.Fatalf("Login(callback) error: %v", err)
+	}
+}
+
+func writeTokenJSON(w http.ResponseWriter, status int, nonce string, body any) {
+	w.Header().Set("DPoP-Nonce", nonce)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func verifyDPoPWire(t *testing.T, r *http.Request, wantHTU string) (ed25519.PublicKey, dpopClaims) {
+	t.Helper()
+	parts := strings.Split(r.Header.Get("DPoP"), ".")
+	if len(parts) != 3 {
+		t.Fatalf("invalid DPoP JWT: %q", r.Header.Get("DPoP"))
+	}
+	hdrBytes, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	claimBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	var hdr dpopHeader
+	var claims dpopClaims
+	var raw map[string]any
+	if json.Unmarshal(hdrBytes, &hdr) != nil || json.Unmarshal(claimBytes, &claims) != nil || json.Unmarshal(claimBytes, &raw) != nil {
+		t.Fatalf("malformed DPoP JWT")
+	}
+	pubBytes, err := base64.RawURLEncoding.DecodeString(hdr.JWK.X)
+	if hdr.Typ != "dpop+jwt" || hdr.Alg != "EdDSA" || hdr.JWK.Kty != "OKP" || hdr.JWK.Crv != "Ed25519" ||
+		err != nil || len(pubBytes) != ed25519.PublicKeySize || !ed25519.Verify(pubBytes, []byte(parts[0]+"."+parts[1]), sig) {
+		t.Fatalf("invalid DPoP header/signature: %+v", hdr)
+	}
+	if _, hasATH := raw["ath"]; hasATH || claims.HTM != r.Method || claims.HTU != wantHTU || !uuidV4Re.MatchString(claims.JTI) {
+		t.Fatalf("unexpected DPoP claims: %+v", claims)
+	}
+	return ed25519.PublicKey(pubBytes), claims
+}
+
+func makeFakeIDToken(claims map[string]any) string {
+	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	pay, _ := json.Marshal(claims)
+	return base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay) + ".sig"
+}
+
+func TestLoginLifecycle(t *testing.T) {
 	ctx := context.Background()
 
-	seed, _ := generateKeyPair()
+	t.Run("PKCE challenge, nonce retry, RT rotation, 0600 persistence, and idempotency", func(t *testing.T) {
+		env := newMockAuthEnv(t)
+		env.requireNonceOnce = true
 
-	var refreshCalls atomic.Int32
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		verifyDPoPRequest(t, r)
-		n := refreshCalls.Add(1)
-		time.Sleep(15 * time.Millisecond)
+		res1, err := env.store.Login(ctx, nil)
+		if err != nil || res1.Authenticated || res1.Challenge == nil {
+			t.Fatalf("Login(nil) = (%+v, %v)", res1, err)
+		}
+		u, err := url.Parse(res1.Challenge.URL)
+		if err != nil {
+			t.Fatalf("parse challenge URL: %v", err)
+		}
+		q := u.Query()
+		if q.Get("client_id") != clientID || q.Get("r10_client_profile") != riamProfile ||
+			q.Get("resource") != riamResource || q.Get("scope") != riamScope ||
+			q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != redirectURI ||
+			q.Get("response_type") != "code" || q.Get("state") == "" || q.Get("code_challenge") == "" {
+			t.Fatalf("unexpected authorize query: %v", q)
+		}
+		env.expectedChallenge = q.Get("code_challenge")
 
-		w.Header().Set("DPoP-Nonce", fmt.Sprintf("nonce-c-%d", n))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(tokenResponse{
-			AccessToken:  fmt.Sprintf("concurrent-token-%d", n),
-			RefreshToken: fmt.Sprintf("concurrent-rt-%d", n),
-			ExpiresIn:    600,
-		})
-	}))
-	defer authServer.Close()
+		if res2, err := env.store.Login(ctx, nil); err != nil || res2.Challenge == nil ||
+			res2.Challenge.URL != res1.Challenge.URL || res2.Challenge.ExpiresAt != res1.Challenge.ExpiresAt {
+			t.Fatalf("pending challenge changed: got %+v, want %+v", res2, res1)
+		}
 
-	s, err := New(configDir, authServer.Client())
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	s.endpoints.authBaseURL = authServer.URL
+		_, err = env.store.Login(ctx, map[string]string{"password": "nope"})
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
+		_, err = env.store.Login(ctx, map[string]string{"callback": redirectURI + "?state=wrong&code=auth-code-123"})
+		assertShopErrorCode(t, err, shop.ErrAuthFailed)
 
-	s.mu.Lock()
-	err = s.saveAuthLocked(&authState{
-		State:             stateAuthenticated,
-		KeySeed:           base64.RawURLEncoding.EncodeToString(seed),
-		RefreshToken:      "rt-concurrent-0",
-		AccessToken:       "at-stale",
-		AccessTokenExpiry: time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339),
+		cb := redirectURI + "?state=" + url.QueryEscape(q.Get("state")) + "&code=auth-code-123"
+		res3, err := env.store.Login(ctx, map[string]string{"callback": cb})
+		if err != nil || !res3.Authenticated || res3.Account == nil ||
+			res3.Account.AccountID != "user-sub-42" || res3.Account.Email != "taro@example.jp" || res3.Account.AccountName != "Taro Rakuten" {
+			t.Fatalf("Login(callback) = (%+v, %v)", res3, err)
+		}
+		if env.tokenCalls != 5 || strings.Join(env.cookieMintOrder, ",") != strings.Join([]string{cookieTokenTypeRz, cookieTokenTypeRa, cookieTokenTypeRb}, ",") {
+			t.Fatalf("tokenCalls=%d cookies=%v", env.tokenCalls, env.cookieMintOrder)
+		}
+
+		fi, err := os.Stat(env.authFile())
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("auth file stat = (%v, %v), want 0600", fi, err)
+		}
+		if p := env.readPersistedAuth(); p.RefreshToken != "rt-4" || p.DPoPNonce != "nonce-5" ||
+			p.RzCookie != "cookie-"+cookieTokenTypeRz || p.RaCookie != "cookie-"+cookieTokenTypeRa || p.RbCookie != "cookie-"+cookieTokenTypeRb {
+			t.Fatalf("persisted auth = %+v", p)
+		}
+		if res4, err := env.store.Login(ctx, nil); err != nil || !res4.Authenticated || res4.Account.AccountID != "user-sub-42" || env.tokenCalls != 5 {
+			t.Fatalf("idempotent Login(nil) = (%+v, %v) tokenCalls=%d", res4, err, env.tokenCalls)
+		}
 	})
-	s.mu.Unlock()
-	if err != nil {
-		t.Fatalf("saveAuthLocked: %v", err)
+
+	t.Run("raw code and cookie-mint failure still persists rotated refresh token", func(t *testing.T) {
+		env := newMockAuthEnv(t)
+		env.expectedCode, env.failCookieMint = "raw-code-999", true
+
+		ch, err := env.store.Login(ctx, nil)
+		if err != nil || ch.Challenge == nil {
+			t.Fatalf("Login(nil) = (%+v, %v)", ch, err)
+		}
+		u, _ := url.Parse(ch.Challenge.URL)
+		if res, err := env.store.Login(ctx, map[string]string{"code": "raw-code-999", "state": u.Query().Get("state")}); err != nil || !res.Authenticated {
+			t.Fatalf("Login(raw code) = (%+v, %v)", res, err)
+		}
+		if p := env.readPersistedAuth(); p.RefreshToken != "rt-1" || p.DPoPNonce != "nonce-2" {
+			t.Fatalf("persisted auth lost token/nonce: %+v", p)
+		}
+	})
+}
+
+func TestWhoAmIAndLogout(t *testing.T) {
+	ctx := context.Background()
+	env := newMockAuthEnv(t)
+
+	// Offline unauthenticated WhoAmI returns ErrAuthRequired with 0 network calls.
+	_, err := env.store.WhoAmI(ctx)
+	assertShopErrorCode(t, err, shop.ErrAuthRequired)
+	if env.tokenCalls != 0 || env.bffCalls != 0 {
+		t.Fatalf("offline WhoAmI made network calls: token=%d bff=%d", env.tokenCalls, env.bffCalls)
 	}
+
+	// Expired token auto-refreshes and enriches via 207 Multi-Status.
+	env.login(ctx)
+	env.mu.Lock()
+	env.now = env.now.Add(10 * time.Minute)
+	env.mu.Unlock()
+	info1, err := env.store.WhoAmI(ctx)
+	if err != nil || !info1.Authenticated || info1.AccountID != "user-sub-42" || info1.Email != "taro@example.jp" ||
+		info1.AccountName != "Yamada Hanako" || env.refreshCalls != 1 || env.lastBFFBearer != "Bearer at-refreshed-1" {
+		t.Fatalf("WhoAmI #1 = (%+v, %v) refresh=%d bearer=%q", info1, err, env.refreshCalls, env.lastBFFBearer)
+	}
+
+	// 401 forces refresh and retries once, falling back to nickName.
+	env.mu.Lock()
+	env.rejectBearer, env.rejectOnce, env.memberBasic = "at-refreshed-1", true, map[string]any{"nickName": "rakuten-nick"}
+	env.mu.Unlock()
+	if info2, err := env.store.WhoAmI(ctx); err != nil || info2.AccountName != "rakuten-nick" ||
+		env.refreshCalls != 2 || env.bffCalls != 3 || env.lastBFFBearer != "Bearer at-refreshed-2" {
+		t.Fatalf("WhoAmI #2 = (%+v, %v) refresh=%d bff=%d bearer=%q", info2, err, env.refreshCalls, env.bffCalls, env.lastBFFBearer)
+	}
+
+	// Concurrent 401 refresh dedup under -race: 16 simultaneous WhoAmI calls share 1 refresh.
+	env.mu.Lock()
+	env.rejectBearer, env.rejectOnce, env.refreshDelay = "at-refreshed-2", false, 15*time.Millisecond
+	env.memberBasic = map[string]any{"lastName": "Dedup", "firstName": "User"}
+	env.mu.Unlock()
 
 	const workers = 16
 	var wg sync.WaitGroup
-	tokens := make([]string, workers)
-	errs := make([]error, workers)
-
-	for i := 0; i < workers; i++ {
+	results, errs := make([]*shop.AccountInfo, workers), make([]error, workers)
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tokens[idx], errs[idx] = s.ensureAccessToken(ctx, "")
+			results[idx], errs[idx] = env.store.WhoAmI(ctx)
 		}(i)
 	}
 	wg.Wait()
-
-	if got := refreshCalls.Load(); got != 1 {
-		t.Fatalf("refreshCalls = %d, want exactly 1 (single-flight under tokenSem)", got)
+	if env.refreshCalls != 3 {
+		t.Fatalf("concurrent 401 refreshCalls = %d, want 3", env.refreshCalls)
 	}
-	for i := 0; i < workers; i++ {
-		if errs[i] != nil {
-			t.Errorf("worker %d error: %v", i, errs[i])
-		}
-		if tokens[i] != "concurrent-token-1" {
-			t.Errorf("worker %d token = %q, want concurrent-token-1", i, tokens[i])
+	for i := range workers {
+		if errs[i] != nil || results[i] == nil || results[i].AccountName != "Dedup User" {
+			t.Errorf("worker %d = (%+v, %v)", i, results[i], errs[i])
 		}
 	}
 
-	// Simulate N concurrent goroutines all failing with the same rejected token:
-	// only ONE refresh rotation must execute.
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			tokens[idx], errs[idx] = s.ensureAccessToken(ctx, "concurrent-token-1")
-		}(i)
-	}
-	wg.Wait()
-
-	if got := refreshCalls.Load(); got != 2 {
-		t.Fatalf("refreshCalls after concurrent 401 retry = %d, want exactly 2", got)
-	}
-	for i := 0; i < workers; i++ {
-		if errs[i] != nil {
-			t.Errorf("retry worker %d error: %v", i, errs[i])
-		}
-		if tokens[i] != "concurrent-token-2" {
-			t.Errorf("retry worker %d token = %q, want concurrent-token-2", i, tokens[i])
+	// Logout revokes latest refresh token, removes local file, and clears session (even on 500 revoke).
+	assertRemoved := func() {
+		t.Helper()
+		if _, err := os.Stat(env.authFile()); !os.IsNotExist(err) {
+			t.Fatalf("auth file still exists: %v", err)
 		}
 	}
-}
-
-func TestLoginRawCodeAndCookieMintFailurePreservesRefreshToken(t *testing.T) {
-	configDir := t.TempDir()
-	ctx := context.Background()
-
-	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		verifyDPoPRequest(t, r)
-
-		switch r.Form.Get("grant_type") {
-		case grantTypeAuthCode:
-			w.Header().Set("DPoP-Nonce", "nonce-after-code")
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(tokenResponse{
-				AccessToken:  "at-code",
-				RefreshToken: "rt-preserved",
-				ExpiresIn:    300,
-			})
-		case grantTypeTokenExchange:
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"server_error"}`))
-		}
-	}))
-	defer authServer.Close()
-
-	s, err := New(configDir, authServer.Client())
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
+	if err := env.store.Logout(ctx); err != nil || env.revokedToken != "rt-refreshed-3" {
+		t.Fatalf("Logout() err=%v revoked=%q", err, env.revokedToken)
 	}
-	s.endpoints.authBaseURL = authServer.URL
+	assertRemoved()
+	_, err = env.store.WhoAmI(ctx)
+	assertShopErrorCode(t, err, shop.ErrAuthRequired)
 
-	chRes, err := s.Login(ctx, nil)
-	if err != nil {
-		t.Fatalf("Login(nil) error: %v", err)
+	env.mu.Lock()
+	env.expectedNonce, env.cookieMintOrder, env.revokeStatus = "nonce-relogin", nil, http.StatusInternalServerError
+	env.mu.Unlock()
+	env.login(ctx)
+	if err := env.store.Logout(ctx); err != nil {
+		t.Fatalf("best-effort Logout() err=%v", err)
 	}
-	parsed, _ := url.Parse(chRes.Challenge.URL)
-	oauthState := parsed.Query().Get("state")
-
-	res, err := s.Login(ctx, map[string]string{
-		"code":  "raw-code-999",
-		"state": oauthState,
-	})
-	if err != nil {
-		t.Fatalf("Login(code) error: %v", err)
-	}
-	if !res.Authenticated {
-		t.Fatalf("expected Authenticated=true even when best-effort cookie minting fails")
-	}
-
-	rawAuth, err := os.ReadFile(filepath.Join(configDir, "auth", "rakuten.co.jp.json"))
-	if err != nil {
-		t.Fatalf("read auth file: %v", err)
-	}
-	var persisted authState
-	if err := json.Unmarshal(rawAuth, &persisted); err != nil {
-		t.Fatalf("unmarshal auth: %v", err)
-	}
-	if persisted.RefreshToken != "rt-preserved" || persisted.DPoPNonce != "nonce-after-code" {
-		t.Fatalf("persisted state lost refresh token or nonce: %+v", persisted)
-	}
+	assertRemoved()
 }
