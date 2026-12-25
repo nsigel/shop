@@ -38,6 +38,19 @@ func runCLI(t *testing.T, configDir string, args ...string) (string, error) {
 		done <- copyErr
 	}()
 
+	writerClosed := false
+	readerClosed := false
+	defer func() {
+		os.Stdout = origStdout
+		if !writerClosed {
+			_ = w.Close()
+			<-done
+		}
+		if !readerClosed {
+			_ = r.Close()
+		}
+	}()
+
 	root := cli.New()
 	root.SetOut(w)
 	root.SetErr(io.Discard)
@@ -47,10 +60,12 @@ func runCLI(t *testing.T, configDir string, args ...string) (string, error) {
 	execErr := root.Execute()
 
 	os.Stdout = origStdout
+	writerClosed = true
 	if closeErr := w.Close(); closeErr != nil {
 		t.Fatalf("close stdout pipe writer: %v", closeErr)
 	}
 	copyErr := <-done
+	readerClosed = true
 	if closeErr := r.Close(); closeErr != nil {
 		t.Fatalf("close stdout pipe reader: %v", closeErr)
 	}
@@ -140,6 +155,23 @@ func TestRakutenStoreInfoAndAutoDiscovery(t *testing.T) {
 
 func TestRakutenCapabilitiesFormats(t *testing.T) {
 	cfgDir := t.TempDir()
+
+	t.Run("compact_json", func(t *testing.T) {
+		out, err := runCLI(t, cfgDir, "capabilities", "-s", "rakuten", "--json")
+		if err != nil {
+			t.Fatalf("shop capabilities -s rakuten --json error: %v", err)
+		}
+		trimmed := strings.TrimSpace(out)
+		if strings.Contains(trimmed, "\n") {
+			t.Errorf("expected single-line compact JSON output, got:\n%s", out)
+		}
+
+		var caps shop.Capabilities
+		if err := json.Unmarshal([]byte(trimmed), &caps); err != nil {
+			t.Fatalf("unmarshal compact capabilities JSON: %v", err)
+		}
+		assertAllRakutenCapabilities(t, caps)
+	})
 
 	t.Run("pretty_json", func(t *testing.T) {
 		out, err := runCLI(t, cfgDir, "capabilities", "-s", "rakuten", "--pretty")

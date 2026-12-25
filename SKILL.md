@@ -36,11 +36,11 @@ Rakuten Ichiba uses RIAM OAuth 2.0 + PKCE + Ed25519 DPoP:
 # 1. Start — returns .challenge.url for the user to open in a browser
 shop login rakuten
 
-# 2. Complete — pass the full redirect URL copied from the browser
+# 2. Complete — pass the full jp.co.rakuten.android:// redirect URL (copy from address bar or DevTools Network tab)
 shop login rakuten callback='<redirect-url>'
 # → .authenticated = true
 
-# 3. Checkout step-up (only if `shop checkout` returns auth_expired with details.checkoutAuthUrl)
+# 3. Checkout step-up (only if checkout/addresses/payments/order place returns auth_expired with details.checkoutAuthUrl)
 shop login rakuten checkout_callback='<redirect-url>'
 ```
 
@@ -84,7 +84,7 @@ Flags: `--sort` (relevance|price_low|price_high|rating|newest|best_seller), `--p
 
 Facebook Marketplace: `--store facebook --filter latitude=<latitude> --filter longitude=<longitude>`. Both coordinates are required; `city` is no longer supported. Search is stateless and uses one GraphQL request per native batch, with no HTML bootstrap, JavaScript discovery, or provider caches. Optional `--filter radius=` (miles, or `km` suffix). Use `--sort newest` for the newest local-pickup feed (shipping is off unless `--filter shipping=true`) and `--filter days_since_listed=N` to limit listing age to 1–365 days. Search uses native Marketplace GraphQL with explicit city coordinates, radius, sort, and listing-age variables. Search results include `attributes.location`, Facebook's Unix `attributes.creationTime` when available, with no independent distance verification. Radius is requested upstream; Facebook may include outside-radius recommendations. No `attributes.distanceKm` is supplied. `--page` follows Facebook's native cursor batches using `loadNext(24)`. `--page-size` caps a page locally without changing cursor boundaries, and `hasMore` mirrors Facebook's next-cursor state. `--min-price` / `--max-price` work. No cart or checkout.
 
-Rakuten Ichiba: `--store rakuten` (or `rakuten.co.jp` / supported subdomains). Guest operation — no login required. Prices are whole JPY (`--min-price 1000` = ¥1,000; do NOT divide by 100). Supported filters include `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<tokens>`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Cursor pagination is not supported.
+Rakuten Ichiba: `--store rakuten` (or `rakuten.co.jp` / supported subdomains). Guest operation — no login required. Prices are whole JPY (`--min-price 1000` = ¥1,000; do NOT divide by 100). Supported filters include `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<tokens>`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. `--page-size` defaults to `30` (max `60`); max `--page` is `1000`. Cursor pagination is not supported.
 
 Response: `.products[]` has id, title, price, rating, url, badge, availability. `.hasMore` for pagination.
 
@@ -170,9 +170,10 @@ shop checkout --address <id> --payment <id> --shipping <id> --coupon <code>
 Returns checkoutId, items, subtotal, shipping, tax, discount, total, shippingAddress, paymentMethod, shippingOptions, estimatedDelivery, warnings. **Does NOT place the order.**
 
 Rakuten Ichiba checkout notes:
-- If `shop checkout` returns `auth_expired` with `details.checkoutAuthUrl`, have the user open that URL and run `shop login rakuten checkout_callback='<redirect-url>'`, then retry `shop checkout`.
+- If `shop checkout`, `shop addresses`, `shop payments`, or `shop order place` returns `auth_expired` with `details.checkoutAuthUrl`, have the user open that URL and run `shop login rakuten checkout_callback='<redirect-url>'`, then retry.
 - `--payment` accepts `card:<cardId>` for saved cards or `method:<paymentId>` (e.g. `method:9` bank transfer, `method:13` 7-Eleven) from `shop payments`.
 - `--shipping` accepts `<methodId>:<carrierId>` from `shop checkout` `.shippingOptions[].id`.
+- Available shop coupons appear in `shop checkout` `.attributes.availableCoupons` and can be applied via `--coupon <code>`.
 
 ### Place Order
 
@@ -293,7 +294,9 @@ Errors JSON on stderr: `{"code": "...", "message": "..."}`. Key exit codes:
 - 10 `auth_required` / 11 `auth_expired` — re-login
 - 30 `not_found` — bad ASIN / 31 `out_of_stock` — unavailable
 - 40 `cart_empty` / 41 `cart_changed` — re-run checkout before placing
+- 42 `quantity_limit` — requested quantity exceeds item or cart limit
 - 50 `rate_limited` — back off and retry; honor `details.retryAfter` when supplied
+- 51 `store_error` — store-side error (on Rakuten `order place`, check `details.requires3DS` and `details.redirectUrl`)
 - 51 `upstream_error` — tracking history unavailable or unexpected source response; report the failure, not “invalid tracking number”
 - 2 `invalid_input` — check arguments; duplicate saved shipments leave existing metadata unchanged
 
@@ -370,7 +373,7 @@ Show 2–3 reviews max by default, top helpful first.
 - Rakuten Ichiba guest catalog ops (`search`, `product`, `variants`, `reviews`, `offers`) need no login; `whoami`, `cart`, `addresses`, `payments`, `checkout`, and `order place` require `shop login rakuten`.
 - Rakuten Ichiba product IDs are `<shopId>:<itemId>` or `<shopId>:<itemId>@<variantId>`.
 - Rakuten Ichiba `--payment` uses `card:<cardId>` or `method:<paymentId>`, `--shipping` uses `<methodId>:<carrierId>`, and `order place` may return `store_error` with `details.requires3DS = true` and `details.redirectUrl`.
-- Cart state is per-store, persisted locally. `cart clear` before starting a new purchase flow.
+- Cart state is account/store-side (not merely local) — `cart clear` empties active items in the user's live store cart (leaving Rakuten buy-later items intact); confirm before clearing an existing cart.
 - Amazon only returns the buy-box offer from `offers` (single seller). Other providers (including Rakuten Ichiba's multi-shop JAN discovery) may return multiple offers.
 - `checkout` returns a `checkoutId` tied to cart state — if anything changes, re-checkout.
 - Facebook Marketplace is read-only. Search requires paired `--filter latitude=` and `--filter longitude=`; city-slug lookup is not supported. Product details still read HTML.

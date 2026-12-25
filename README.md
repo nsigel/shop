@@ -175,7 +175,7 @@ The Rakuten Ichiba provider uses a pure-HTTP/REST architecture across Rakuten's 
 
 - **Catalog & member APIs** use Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` for guest catalog calls and `mobileapp-gateway.rakuten.co.jp` for authenticated member/cart endpoints).
 - **Cart & checkout** use Rakuten's JSON Checkout UI-API (`ui-api.cart.step.rakuten.co.jp` and `sp.cart.step.rakuten.co.jp`).
-- **Authentication** uses RIAM OIDC Authorization Code + PKCE S256 + Ed25519 DPoP: run `shop login rakuten`, open the returned URL in a browser, and complete with `shop login rakuten callback='<redirect-url>'`. Rotating refresh tokens and `Rz`/`Ra`/`Rb` session cookies are minted automatically. If `shop checkout` returns `auth_expired` with `details.checkoutAuthUrl`, complete checkout step-up by opening that URL and running `shop login rakuten checkout_callback='<redirect-url>'`.
+- **Authentication** uses RIAM OIDC Authorization Code + PKCE S256 + Ed25519 DPoP: run `shop login rakuten`, open the returned URL in a browser, and complete with `shop login rakuten callback='<redirect-url>'` (desktop browsers will not render the `jp.co.rakuten.android://` redirect; copy the redirect URL from the address bar or DevTools Network tab). Rotating refresh tokens and `Rz`/`Ra`/`Rb` session cookies are minted automatically. If `shop checkout`, `shop addresses`, `shop payments`, or `shop order place` returns `auth_expired` with `details.checkoutAuthUrl`, complete checkout step-up by opening that URL and running `shop login rakuten checkout_callback='<redirect-url>'`.
 
 ### The approach
 
@@ -275,10 +275,10 @@ Full shopping support for `rakuten.co.jp` with whole-JPY pricing (`--min-price 1
 - **Store handles**: `--store rakuten`, `--store rakuten.co.jp`, or supported `rakuten.co.jp` subdomains (`www.rakuten.co.jp`, `ichiba.rakuten.co.jp`, `item.rakuten.co.jp`, `search.rakuten.co.jp`, `sp.cart.step.rakuten.co.jp`, `cart.step.rakuten.co.jp`).
 - **Product IDs**: `<shopId>:<itemId>` or variant-qualified `<shopId>:<itemId>@<variantId>` (returned by `shop search`, `shop variants`, and `shop offers`).
 - **Guest vs. authenticated operations**: `search`, `product`, `variants`, `reviews`, and `offers` work without login. Account, cart, and checkout commands (`whoami`, `cart`, `addresses`, `payments`, `checkout`, `order place`) require `shop login rakuten`.
-- **Search filters**: supports `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<comma-separated-tokens>`, plus `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Cursor pagination is not supported (`--cursor` returns `not_supported`).
+- **Search filters & pagination**: supports `--filter free_shipping=true`, `--filter out_of_stock=true`, `--filter super_deal=true`, `--filter filters=<comma-separated-tokens>`, plus `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. `--page-size` defaults to `30` (max `60`) and max `--page` is `1000`. Cursor pagination is not supported (`--cursor` returns `not_supported`).
 - **Reviews**: `--sort` supports `recent`, `helpful`, and `rating`; max `--page-size` is `30` and max `--page` is `100`.
 - **Offers**: when a product has a JAN code, `shop offers` discovers competing shops across Rakuten Ichiba sorted by total price + shipping (otherwise falls back to the primary shop's offer).
-- **Checkout**: `shop addresses` and `shop payments` require at least one item in the cart. Pass `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven) to `--payment`, and `<methodId>:<carrierId>` to `--shipping`. If `shop order place` requires 3DS2 verification, it returns `store_error` with `details.requires3DS: true` and `details.redirectUrl`.
+- **Checkout**: `shop addresses` and `shop payments` require at least one item in the cart. Pass `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven) to `--payment`, `<methodId>:<carrierId>` to `--shipping`, and coupon codes from `checkout` `attributes.availableCoupons` to `--coupon`. If `shop order place` requires 3DS2 verification, it returns `store_error` with `details.requires3DS: true` and `details.redirectUrl`.
 
 ```bash
 # Authenticate (RIAM OAuth2 + PKCE + DPoP)
@@ -292,10 +292,10 @@ shop variants 384677:10001910 --store rakuten
 shop reviews 400231:10000209 --store rakuten --sort helpful --page-size 30
 shop offers 400231:10000209 --store rakuten
 
-# Cart, checkout, and order (authenticated)
+# Cart, checkout, and order (authenticated — operates on live account cart)
+shop cart clear --store rakuten          # optional: empty active cart before adding
 shop cart add 384677:10001910@r-sku00000003 --store rakuten
 shop cart view --store rakuten
-shop cart clear --store rakuten
 
 # Checkout preview (complete step-up if auth_expired returns details.checkoutAuthUrl)
 shop checkout --store rakuten
