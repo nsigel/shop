@@ -190,5 +190,6 @@ func (s *Store) Capabilities() shop.Capabilities {
 		Reviews:  true,
 		Offers:   true,
 		Variants: true,
+		Cart:     true,
 	}
 }
