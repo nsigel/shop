@@ -59,6 +59,16 @@ func outputError(err error, text bool) int {
 		if retry, ok := shopErr.Details["retryAfter"]; ok {
 			fmt.Fprintf(os.Stderr, "Retry after: %s seconds\n", cleanText(fmt.Sprint(retry)))
 		}
+		if authURL, ok := shopErr.Details["checkoutAuthUrl"]; ok {
+			if s := cleanText(fmt.Sprint(authURL)); s != "" {
+				fmt.Fprintf(os.Stderr, "Checkout auth URL: %s\n", s)
+			}
+		}
+		if redirectURL, ok := shopErr.Details["redirectUrl"]; ok {
+			if s := cleanText(fmt.Sprint(redirectURL)); s != "" {
+				fmt.Fprintf(os.Stderr, "Redirect URL: %s\n", s)
+			}
+		}
 
 		return shop.ExitCode(shopErr)
 	}

@@ -626,7 +626,7 @@ func (s *Store) resolveCheckoutNavigationURL(cs *cartSession, rawTarget string) 
 
 	targetURL, err := cartOrigin.Parse(rawTarget)
 	if err != nil {
-		return "", shop.Errorf(shop.ErrStoreError, "invalid rakuten checkout navigation URL: %v", err)
+		return "", shop.Errorf(shop.ErrStoreError, "invalid rakuten checkout navigation URL: %s", sanitizeCallbackError(err))
 	}
 	if (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
 		return "", shop.Errorf(shop.ErrStoreError, "unsupported rakuten checkout navigation scheme %q", targetURL.Scheme)

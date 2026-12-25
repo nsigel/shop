@@ -511,7 +511,7 @@ func (cs *cartSession) loadPageState(ctx context.Context, pageURL string, dest a
 
 		resp, err := cs.store.client.Do(req)
 		if err != nil {
-			return nil, shop.Errorf(shop.ErrNetwork, "rakuten cart request: %v", err)
+			return nil, shop.Errorf(shop.ErrNetwork, "rakuten cart request (%s): %s", sanitizeURLForError(currentURL), sanitizeCallbackError(err))
 		}
 
 		cs.absorbSetCookies(currentURL, resp.Header.Values("Set-Cookie"))
@@ -534,7 +534,7 @@ func (cs *cartSession) loadPageState(ctx context.Context, pageURL string, dest a
 
 			nextURL, parseErr := currentURL.Parse(loc)
 			if parseErr != nil {
-				return nil, shop.Errorf(shop.ErrStoreError, "rakuten cart invalid redirect URL: %v", parseErr)
+				return nil, shop.Errorf(shop.ErrStoreError, "rakuten cart invalid redirect URL: %s", sanitizeCallbackError(parseErr))
 			}
 			if isRakutenAuthRedirect(nextURL, cs.store.endpoints.authBaseURL, originURL) {
 				return nil, shop.Errorf(shop.ErrAuthExpired, "rakuten cart redirected to auth host %q; session expired", nextURL.Host).
