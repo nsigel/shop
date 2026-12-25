@@ -27,8 +27,9 @@ const (
 )
 
 type bffCommon struct {
-	Include []string `json:"include,omitempty"`
-	Exclude []string `json:"exclude,omitempty"`
+	Include []string       `json:"include,omitempty"`
+	Exclude []string       `json:"exclude,omitempty"`
+	Params  map[string]any `json:"params,omitempty"`
 }
 
 type bffFeatureRequest struct {
@@ -54,6 +55,13 @@ type bffError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Detail  string `json:"detail,omitempty"`
+}
+
+// doBFFGuestEnvelope sends an unauthenticated mobile BFF POST request to the
+// guest gateway and returns the full parsed BFF envelope, allowing callers to
+// inspect required and best-effort features independently (e.g. on HTTP 207).
+func (s *Store) doBFFGuestEnvelope(ctx context.Context, path string, reqBody any) (*bffEnvelopeResponse, error) {
+	return s.doBFFEnvelope(ctx, s.endpoints.guestBFFBaseURL, path, "", reqBody)
 }
 
 // doBFFGuest sends an unauthenticated mobile BFF POST request to the guest
@@ -85,6 +93,15 @@ func (s *Store) doBFFAuthed(ctx context.Context, path string, reqBody any, featu
 }
 
 func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, reqBody any, featureKey string, dest any) error {
+	envelope, err := s.doBFFEnvelope(ctx, baseURL, path, bearerToken, reqBody)
+	if err != nil {
+		return err
+	}
+
+	return decodeBFFFeature(envelope, featureKey, bearerToken != "", dest)
+}
+
+func (s *Store) doBFFEnvelope(ctx context.Context, baseURL, path, bearerToken string, reqBody any) (*bffEnvelopeResponse, error) {
 	var payload []byte
 	var err error
 	if reqBody == nil {
@@ -92,14 +109,14 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 	} else {
 		payload, err = json.Marshal(reqBody)
 		if err != nil {
-			return shop.Errorf(shop.ErrInternal, "marshal rakuten bff request: %v", err)
+			return nil, shop.Errorf(shop.ErrInternal, "marshal rakuten bff request: %v", err)
 		}
 	}
 
 	rawURL := joinURL(baseURL, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil {
-		return shop.Errorf(shop.ErrInternal, "build rakuten bff request: %v", err)
+		return nil, shop.Errorf(shop.ErrInternal, "build rakuten bff request: %v", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -113,24 +130,32 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return shop.Errorf(shop.ErrNetwork, "rakuten bff request: %v", err)
+		return nil, shop.Errorf(shop.ErrNetwork, "rakuten bff request: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readResponseBody(resp, "rakuten bff")
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	authed := bearerToken != ""
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
-		return mapBFFHTTPStatusError(resp.StatusCode, body, authed)
+		return nil, mapBFFHTTPStatusError(resp.StatusCode, body, authed)
 	}
 
 	var envelope bffEnvelopeResponse
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return shop.Errorf(shop.ErrInternal, "parse rakuten bff envelope: %v", err)
+		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten bff envelope: %v", err)
+	}
+
+	return &envelope, nil
+}
+
+func decodeBFFFeature(envelope *bffEnvelopeResponse, featureKey string, authed bool, dest any) error {
+	if envelope == nil {
+		return shop.Errorf(shop.ErrStoreError, "rakuten bff response envelope is empty")
 	}
 
 	feature, ok := envelope.Body[featureKey]

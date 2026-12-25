@@ -6,26 +6,6 @@ import (
 	"github.com/saucesteals/shop"
 )
 
-func (s *Store) Search(_ context.Context, _ *shop.SearchQuery) (*shop.SearchResult, error) {
-	return nil, shop.NotImplemented(providerName, "search")
-}
-
-func (s *Store) Product(_ context.Context, _ string) (*shop.Product, error) {
-	return nil, shop.NotImplemented(providerName, "product")
-}
-
-func (s *Store) Offers(_ context.Context, _ string, _ *shop.OffersQuery) (*shop.OffersResult, error) {
-	return nil, shop.NotImplemented(providerName, "offers")
-}
-
-func (s *Store) Reviews(_ context.Context, _ string, _ *shop.ReviewsQuery) (*shop.ReviewsResult, error) {
-	return nil, shop.NotImplemented(providerName, "reviews")
-}
-
-func (s *Store) Variants(_ context.Context, _ string) (*shop.VariantsResult, error) {
-	return nil, shop.NotImplemented(providerName, "variants")
-}
-
 func (s *Store) Checkout(_ context.Context, _ *shop.CheckoutOpts) (*shop.CheckoutResult, error) {
 	return nil, shop.NotImplemented(providerName, "checkout")
 }

@@ -98,8 +98,14 @@ func TestProviderStoreAndNewClientIsolation(t *testing.T) {
 	if info := st.Info(); info.Domain != "rakuten.co.jp" || info.Provider != "rakuten" {
 		t.Fatalf("Info() = %+v, unexpected", info)
 	}
-	if caps := st.Capabilities(); caps != (shop.Capabilities{}) {
-		t.Fatalf("Capabilities() = %+v, want zero Capabilities in Stage 1", caps)
+	wantCaps := shop.Capabilities{
+		Search:   true,
+		Reviews:  true,
+		Offers:   true,
+		Variants: true,
+	}
+	if caps := st.Capabilities(); caps != wantCaps {
+		t.Fatalf("Capabilities() = %+v, want %+v", caps, wantCaps)
 	}
 
 	custom := &http.Client{Timeout: 0}
@@ -126,11 +132,6 @@ func TestUnsupportedStubs(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"Search", func() error { _, err := s.Search(ctx, &shop.SearchQuery{Query: "tea"}); return err }()},
-		{"Product", func() error { _, err := s.Product(ctx, "shop:123"); return err }()},
-		{"Offers", func() error { _, err := s.Offers(ctx, "shop:123", nil); return err }()},
-		{"Reviews", func() error { _, err := s.Reviews(ctx, "shop:123", nil); return err }()},
-		{"Variants", func() error { _, err := s.Variants(ctx, "shop:123"); return err }()},
 		{"Checkout", func() error { _, err := s.Checkout(ctx, nil); return err }()},
 		{"PlaceOrder", func() error { _, err := s.PlaceOrder(ctx, "chk-1"); return err }()},
 		{"Addresses", func() error { _, err := s.Addresses(ctx); return err }()},
