@@ -100,11 +100,38 @@ func (a *authState) privateKey() (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
+func (s *Store) acquireTokenSem(ctx context.Context) error {
+	select {
+	case s.tokenSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return shop.Errorf(shop.ErrNetwork, "rakuten auth cancelled: %v", ctx.Err())
+	}
+}
+
+func (s *Store) releaseTokenSem() {
+	<-s.tokenSem
+}
+
 // Login implements shop.Store.Login using Rakuten's RIAM OAuth 2.0 PKCE + DPoP flow.
 func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.LoginResult, error) {
 	callback, code, stateParam, hasCreds, err := parseLoginCreds(creds)
 	if err != nil {
 		return nil, err
+	}
+
+	if hasCreds {
+		if err := s.acquireTokenSem(ctx); err != nil {
+			return nil, err
+		}
+		defer s.releaseTokenSem()
+
+		state, err := s.loadAuth()
+		if err != nil {
+			return nil, err
+		}
+
+		return s.completeLogin(ctx, state, callback, code, stateParam)
 	}
 
 	s.mu.Lock()
@@ -113,10 +140,6 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 	state, err := s.loadAuthLocked()
 	if err != nil {
 		return nil, err
-	}
-
-	if hasCreds {
-		return s.completeLoginLocked(ctx, state, callback, code, stateParam)
 	}
 
 	// Already authenticated — idempotent return.
@@ -140,22 +163,25 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 	return s.startChallengeLocked(now)
 }
 
-// Logout implements shop.Store.Logout. It revokes the refresh token on a
-// best-effort basis, deletes the local auth file, and clears in-memory state.
+// Logout implements shop.Store.Logout. It clears local credentials immediately
+// under lock and revokes the refresh token on a best-effort basis outside the lock.
 func (s *Store) Logout(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	state, _ := s.loadAuthLocked()
-	if state != nil && state.RefreshToken != "" {
-		s.revokeTokenBestEffort(ctx, state.RefreshToken)
+	var refreshToken string
+	if state != nil {
+		refreshToken = state.RefreshToken
 	}
 
 	if err := config.DeleteAuth(s.configDir, s.handle); err != nil {
+		s.mu.Unlock()
 		return shop.Errorf(shop.ErrInternal, "delete auth: %v", err)
 	}
+	s.mu.Unlock()
 
-	s.auth = nil
+	if refreshToken != "" {
+		s.revokeTokenBestEffort(ctx, refreshToken)
+	}
 
 	return nil
 }
@@ -164,18 +190,14 @@ func (s *Store) Logout(ctx context.Context) error {
 // the returned AccountInfo with memberPointInfo from the authenticated BFF on
 // a best-effort basis.
 func (s *Store) WhoAmI(ctx context.Context) (*shop.AccountInfo, error) {
-	s.mu.Lock()
-	state, err := s.loadAuthLocked()
+	state, err := s.loadAuth()
 	if err != nil {
-		s.mu.Unlock()
 		return nil, err
 	}
 	if state == nil || !state.isAuthenticated() {
-		s.mu.Unlock()
 		return nil, shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
 	}
 	info := accountInfoFromState(state)
-	s.mu.Unlock()
 
 	var memberInfo memberPointInfoData
 	reqBody := bffEnvelopeRequest{
@@ -195,26 +217,41 @@ func (s *Store) WhoAmI(ctx context.Context) (*shop.AccountInfo, error) {
 		}
 
 		// Reflect any refreshed expiry after doBFFAuthed.
-		s.mu.Lock()
-		if s.auth != nil && s.auth.isAuthenticated() {
-			if exp := preferredExpiry(s.auth); exp != "" {
+		if refreshed, loadErr := s.loadAuth(); loadErr == nil && refreshed != nil && refreshed.isAuthenticated() {
+			if exp := preferredExpiry(refreshed); exp != "" {
 				info.ExpiresAt = exp
 			}
 		}
-		s.mu.Unlock()
 	}
 
 	return info, nil
 }
 
 // ensureAccessToken returns a valid Bearer access token, refreshing via
-// grant_type=refresh_token when forceRefresh is true or the token is missing or
-// within tokenRefreshSkew of expiry.
-func (s *Store) ensureAccessToken(ctx context.Context, forceRefresh bool) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// grant_type=refresh_token when the token is missing, near expiry, or matches
+// failedToken (from a prior 401/403). Concurrent callers deduplicate refreshes.
+func (s *Store) ensureAccessToken(ctx context.Context, failedToken string) (string, error) {
+	// Fast path: check disk state without acquiring the network token semaphore.
+	state, err := s.loadAuth()
+	if err != nil {
+		return "", err
+	}
+	if state == nil || !state.isAuthenticated() {
+		return "", shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
+	}
+	now := s.now()
+	if state.AccessToken != "" && state.AccessToken != failedToken && !isExpiredOrNear(state.AccessTokenExpiry, now, tokenRefreshSkew) {
+		return state.AccessToken, nil
+	}
 
-	state, err := s.loadAuthLocked()
+	if err := s.acquireTokenSem(ctx); err != nil {
+		return "", err
+	}
+	defer s.releaseTokenSem()
+
+	// Double-check after acquiring the token semaphore so concurrent 401 retries
+	// reuse the newly refreshed token instead of rotating refresh_token N times.
+	state, err = s.loadAuth()
 	if err != nil {
 		return "", err
 	}
@@ -222,8 +259,8 @@ func (s *Store) ensureAccessToken(ctx context.Context, forceRefresh bool) (strin
 		return "", shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
 	}
 
-	now := s.now()
-	if !forceRefresh && state.AccessToken != "" && !isExpiredOrNear(state.AccessTokenExpiry, now, tokenRefreshSkew) {
+	now = s.now()
+	if state.AccessToken != "" && state.AccessToken != failedToken && !isExpiredOrNear(state.AccessTokenExpiry, now, tokenRefreshSkew) {
 		return state.AccessToken, nil
 	}
 
@@ -236,32 +273,39 @@ func (s *Store) ensureAccessToken(ctx context.Context, forceRefresh bool) (strin
 		return "", err
 	}
 
+	// RIAMRefreshFetcher sends only grant_type, client_id, and refresh_token
+	// (no resource/scope — Rakuten's /sso/token rejects them on refresh_token).
 	form := url.Values{
 		"grant_type":    {grantTypeRefreshToken},
 		"client_id":     {clientID},
 		"refresh_token": {state.RefreshToken},
-		"resource":      {riamResource},
-		"scope":         {riamScope},
 	}
 
 	next := *state
 	tok, err := s.postTokenWithDPoP(ctx, priv, &next, form, shop.ErrAuthExpired)
 	if err != nil {
-		// Preserve any updated DPoP nonce from the server response.
-		state.DPoPNonce = next.DPoPNonce
+		if next.DPoPNonce != state.DPoPNonce {
+			state.DPoPNonce = next.DPoPNonce
+			_ = s.saveAuth(state)
+		}
 		return "", err
 	}
+
+	if tok.RefreshToken != "" {
+		next.RefreshToken = tok.RefreshToken
+	}
 	if tok.AccessToken == "" {
+		// Persist any rotated refresh token or DPoP nonce before surfacing error.
+		if next.RefreshToken != state.RefreshToken || next.DPoPNonce != state.DPoPNonce {
+			_ = s.saveAuth(&next)
+		}
 		return "", shop.Errorf(shop.ErrAuthExpired, "rakuten token refresh returned empty access_token")
 	}
 
 	next.AccessToken = tok.AccessToken
 	next.AccessTokenExpiry = computeExpiry(s.now(), tok.ExpiresIn, defaultAccessTokenTTL)
-	if tok.RefreshToken != "" {
-		next.RefreshToken = tok.RefreshToken
-	}
 
-	if err := s.saveAuthLocked(&next); err != nil {
+	if err := s.saveAuth(&next); err != nil {
 		return "", err
 	}
 
@@ -272,10 +316,28 @@ func (s *Store) ensureAccessToken(ctx context.Context, forceRefresh bool) (strin
 // missing or near-expiry cookies via RFC 8693 token-exchange and persisting
 // rotated refresh tokens and DPoP nonces.
 func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (rz, ra, rb string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if !forceRefresh {
+		state, loadErr := s.loadAuth()
+		if loadErr != nil {
+			return "", "", "", loadErr
+		}
+		if state == nil || !state.isAuthenticated() {
+			return "", "", "", shop.Errorf(shop.ErrAuthRequired, "not authenticated; run 'shop login --store %s' first", s.handle)
+		}
+		now := s.now()
+		if state.RzCookie != "" && !isExpiredOrNear(state.RzExpiry, now, tokenRefreshSkew) &&
+			state.RaCookie != "" && !isExpiredOrNear(state.RaExpiry, now, tokenRefreshSkew) &&
+			state.RbCookie != "" && !isExpiredOrNear(state.RbExpiry, now, tokenRefreshSkew) {
+			return state.RzCookie, state.RaCookie, state.RbCookie, nil
+		}
+	}
 
-	state, err := s.loadAuthLocked()
+	if err := s.acquireTokenSem(ctx); err != nil {
+		return "", "", "", err
+	}
+	defer s.releaseTokenSem()
+
+	state, err := s.loadAuth()
 	if err != nil {
 		return "", "", "", err
 	}
@@ -291,20 +353,20 @@ func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (rz, ra, r
 	now := s.now()
 	needRz := forceRefresh || state.RzCookie == "" || isExpiredOrNear(state.RzExpiry, now, tokenRefreshSkew)
 	needRa := forceRefresh || state.RaCookie == "" || isExpiredOrNear(state.RaExpiry, now, tokenRefreshSkew)
-	needRb := forceRefresh || state.RbCookie == "" || (state.RbExpiry != "" && isExpiredOrNear(state.RbExpiry, now, tokenRefreshSkew))
+	needRb := forceRefresh || state.RbCookie == "" || isExpiredOrNear(state.RbExpiry, now, tokenRefreshSkew)
 
 	if needRz {
-		if err := s.mintCookieLocked(ctx, priv, state, cookieTokenTypeRz); err != nil {
+		if err := s.mintCookie(ctx, priv, state, cookieTokenTypeRz); err != nil {
 			return "", "", "", err
 		}
 	}
 	if needRa {
-		if err := s.mintCookieLocked(ctx, priv, state, cookieTokenTypeRa); err != nil {
+		if err := s.mintCookie(ctx, priv, state, cookieTokenTypeRa); err != nil {
 			return "", "", "", err
 		}
 	}
 	if needRb {
-		if err := s.mintCookieLocked(ctx, priv, state, cookieTokenTypeRb); err != nil {
+		if err := s.mintCookie(ctx, priv, state, cookieTokenTypeRb); err != nil {
 			return "", "", "", err
 		}
 	}
@@ -328,6 +390,9 @@ func parseLoginCreds(creds map[string]string) (callback, code, stateParam string
 
 	if callback != "" && code != "" {
 		return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")
+	}
+	if callback != "" && stateParam != "" {
+		return "", "", "", false, shop.Errorf(shop.ErrInvalidInput, "do not combine callback with separate state parameter")
 	}
 
 	hasCreds = callback != "" || code != "" || stateParam != ""
@@ -399,7 +464,7 @@ func (s *Store) buildAuthorizeURL(codeChallenge, oauthState string) string {
 	return joinURL(s.endpoints.authBaseURL, "/sso/authorize") + "?" + params.Encode()
 }
 
-func (s *Store) completeLoginLocked(ctx context.Context, state *authState, callback, code, stateParam string) (*shop.LoginResult, error) {
+func (s *Store) completeLogin(ctx context.Context, state *authState, callback, code, stateParam string) (*shop.LoginResult, error) {
 	if state == nil || !state.isPending() {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "no pending login challenge; run 'shop login --store %s' first", s.handle)
 	}
@@ -440,7 +505,10 @@ func (s *Store) completeLoginLocked(ctx context.Context, state *authState, callb
 	next := *state
 	tok, err := s.postTokenWithDPoP(ctx, priv, &next, form, shop.ErrAuthFailed)
 	if err != nil {
-		state.DPoPNonce = next.DPoPNonce
+		if next.DPoPNonce != state.DPoPNonce {
+			state.DPoPNonce = next.DPoPNonce
+			_ = s.saveAuth(state)
+		}
 		return nil, err
 	}
 	if tok.AccessToken == "" {
@@ -473,7 +541,7 @@ func (s *Store) completeLoginLocked(ctx context.Context, state *authState, callb
 
 	// Persist immediately after code exchange so the refresh token is never
 	// lost if best-effort cookie minting fails.
-	if err := s.saveAuthLocked(&next); err != nil {
+	if err := s.saveAuth(&next); err != nil {
 		return nil, err
 	}
 
@@ -481,7 +549,7 @@ func (s *Store) completeLoginLocked(ctx context.Context, state *authState, callb
 	// rotated refresh token and DPoP nonce.
 	if next.RefreshToken != "" {
 		for _, cookieType := range []string{cookieTokenTypeRz, cookieTokenTypeRa, cookieTokenTypeRb} {
-			if err := s.mintCookieLocked(ctx, priv, &next, cookieType); err != nil {
+			if err := s.mintCookie(ctx, priv, &next, cookieType); err != nil {
 				break
 			}
 		}
@@ -497,7 +565,8 @@ func extractAuthCodeAndState(callback, code, stateParam string) (authCode, retur
 	if callback != "" {
 		u, parseErr := url.Parse(callback)
 		if parseErr != nil {
-			return "", "", shop.Errorf(shop.ErrInvalidInput, "invalid callback URL: %v", parseErr)
+			// Omit parseErr so raw OAuth code/state parameters cannot leak into logs.
+			return "", "", shop.Errorf(shop.ErrInvalidInput, "invalid callback URL")
 		}
 
 		q := u.Query()
@@ -543,7 +612,8 @@ func (s *Store) postTokenWithDPoP(ctx context.Context, priv ed25519.PrivateKey, 
 	tokenURL := joinURL(s.endpoints.authBaseURL, "/sso/token")
 
 	for attempt := 0; attempt < 2; attempt++ {
-		proof, err := buildDPoPProof(priv, http.MethodPost, tokenURL, state.DPoPNonce, s.now())
+		prevNonce := state.DPoPNonce
+		proof, err := buildDPoPProof(priv, http.MethodPost, tokenURL, prevNonce, s.now())
 		if err != nil {
 			return nil, shop.Errorf(shop.ErrInternal, "build dpop proof: %v", err)
 		}
@@ -563,16 +633,14 @@ func (s *Store) postTokenWithDPoP(ctx context.Context, priv ed25519.PrivateKey, 
 			return nil, shop.Errorf(shop.ErrNetwork, "rakuten token request: %v", err)
 		}
 
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+		body, readErr := readResponseBody(resp, "rakuten token")
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return nil, shop.Errorf(shop.ErrNetwork, "read rakuten token response: %v", readErr)
-		}
-		if len(body) > maxResponseSize {
-			return nil, shop.Errorf(shop.ErrStoreError, "rakuten token response exceeds size limit")
+			return nil, readErr
 		}
 
-		if newNonce := strings.TrimSpace(resp.Header.Get("DPoP-Nonce")); newNonce != "" {
+		newNonce := strings.TrimSpace(resp.Header.Get("DPoP-Nonce"))
+		if newNonce != "" {
 			state.DPoPNonce = newNonce
 		}
 
@@ -587,9 +655,10 @@ func (s *Store) postTokenWithDPoP(ctx context.Context, priv ed25519.PrivateKey, 
 			return &tok, nil
 		}
 
-		// Retry once on DPoP nonce challenge.
+		// Retry once on DPoP nonce challenge only when the server returned a
+		// distinct fresh nonce.
 		if attempt == 0 && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized) &&
-			tok.Error == "use_dpop_nonce" && state.DPoPNonce != "" {
+			tok.Error == "use_dpop_nonce" && newNonce != "" && newNonce != prevNonce {
 			continue
 		}
 
@@ -620,7 +689,7 @@ func mapTokenError(statusCode int, tok *tokenResponse, body []byte, authErrCode 
 	}
 }
 
-func (s *Store) mintCookieLocked(ctx context.Context, priv ed25519.PrivateKey, state *authState, requestedTokenType string) error {
+func (s *Store) mintCookie(ctx context.Context, priv ed25519.PrivateKey, state *authState, requestedTokenType string) error {
 	if state.RefreshToken == "" {
 		return shop.Errorf(shop.ErrAuthExpired, "refresh token missing; run 'shop login --store %s' again", s.handle)
 	}
@@ -633,29 +702,47 @@ func (s *Store) mintCookieLocked(ctx context.Context, priv ed25519.PrivateKey, s
 		"requested_token_type": {requestedTokenType},
 	}
 
-	tok, err := s.postTokenWithDPoP(ctx, priv, state, form, shop.ErrAuthExpired)
+	next := *state
+	tok, err := s.postTokenWithDPoP(ctx, priv, &next, form, shop.ErrAuthExpired)
 	if err != nil {
+		if next.DPoPNonce != state.DPoPNonce {
+			state.DPoPNonce = next.DPoPNonce
+			_ = s.saveAuth(state)
+		}
 		return err
 	}
 
 	if tok.RefreshToken != "" {
-		state.RefreshToken = tok.RefreshToken
+		next.RefreshToken = tok.RefreshToken
+	}
+	if tok.AccessToken == "" {
+		// Persist any rotated refresh token or DPoP nonce before surfacing error.
+		if next.RefreshToken != state.RefreshToken || next.DPoPNonce != state.DPoPNonce {
+			_ = s.saveAuth(&next)
+			*state = next
+		}
+		return shop.Errorf(shop.ErrAuthExpired, "rakuten cookie exchange (%s) returned empty value", requestedTokenType)
 	}
 
 	expiry := computeExpiry(s.now(), tok.ExpiresIn, defaultCookieTTL)
 	switch requestedTokenType {
 	case cookieTokenTypeRz:
-		state.RzCookie = tok.AccessToken
-		state.RzExpiry = expiry
+		next.RzCookie = tok.AccessToken
+		next.RzExpiry = expiry
 	case cookieTokenTypeRa:
-		state.RaCookie = tok.AccessToken
-		state.RaExpiry = expiry
+		next.RaCookie = tok.AccessToken
+		next.RaExpiry = expiry
 	case cookieTokenTypeRb:
-		state.RbCookie = tok.AccessToken
-		state.RbExpiry = expiry
+		next.RbCookie = tok.AccessToken
+		next.RbExpiry = expiry
 	}
 
-	return s.saveAuthLocked(state)
+	if err := s.saveAuth(&next); err != nil {
+		return err
+	}
+	*state = next
+
+	return nil
 }
 
 func (s *Store) revokeTokenBestEffort(ctx context.Context, refreshToken string) {
@@ -681,11 +768,21 @@ func (s *Store) revokeTokenBestEffort(ctx context.Context, refreshToken string) 
 	_ = resp.Body.Close()
 }
 
-func (s *Store) loadAuthLocked() (*authState, error) {
-	if s.auth != nil {
-		return s.auth, nil
-	}
+func (s *Store) loadAuth() (*authState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
+	return s.loadAuthLocked()
+}
+
+func (s *Store) saveAuth(state *authState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.saveAuthLocked(state)
+}
+
+func (s *Store) loadAuthLocked() (*authState, error) {
 	raw, err := config.LoadAuth(s.configDir, s.handle)
 	if err != nil {
 		return nil, shop.Errorf(shop.ErrConfigError, "load auth: %v", err)
@@ -699,9 +796,7 @@ func (s *Store) loadAuthLocked() (*authState, error) {
 		return nil, shop.Errorf(shop.ErrConfigError, "parse auth state: %v", err)
 	}
 
-	s.auth = &state
-
-	return s.auth, nil
+	return &state, nil
 }
 
 func (s *Store) saveAuthLocked(state *authState) error {
@@ -713,8 +808,6 @@ func (s *Store) saveAuthLocked(state *authState) error {
 	if err := config.SaveAuth(s.configDir, s.handle, data); err != nil {
 		return shop.Errorf(shop.ErrConfigError, "save auth: %v", err)
 	}
-
-	s.auth = state
 
 	return nil
 }
@@ -764,11 +857,13 @@ type memberBasicInfo struct {
 	FirstName string `json:"firstName,omitempty"`
 	NickName  string `json:"nickName,omitempty"`
 	Email     string `json:"email,omitempty"`
-	Rank      string `json:"rank,omitempty"`
 }
 
 type memberPointInfo struct {
-	TotalPoint int `json:"totalPoint,omitempty"`
+	HoldingPoint int64 `json:"holdingPoint,omitempty"`
+	FixedPoint   int   `json:"fixedPoint,omitempty"`
+	LimitedPoint int   `json:"limitedPoint,omitempty"`
+	Rank         int   `json:"rank,omitempty"`
 }
 
 func formatMemberName(b *memberBasicInfo) string {

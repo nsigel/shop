@@ -360,6 +360,9 @@ func TestWhoAmIRefresh401RetryAndLogout(t *testing.T) {
 			if r.Form.Get("grant_type") != grantTypeRefreshToken {
 				t.Errorf("grant_type = %q, want refresh_token", r.Form.Get("grant_type"))
 			}
+			if r.Form.Get("resource") != "" || r.Form.Get("scope") != "" {
+				t.Errorf("refresh_token must not send resource=%q or scope=%q", r.Form.Get("resource"), r.Form.Get("scope"))
+			}
 
 			mu.Lock()
 			refreshCount++
@@ -659,13 +662,13 @@ func TestConcurrentEnsureAccessToken(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tokens[idx], errs[idx] = s.ensureAccessToken(ctx, false)
+			tokens[idx], errs[idx] = s.ensureAccessToken(ctx, "")
 		}(i)
 	}
 	wg.Wait()
 
 	if got := refreshCalls.Load(); got != 1 {
-		t.Fatalf("refreshCalls = %d, want exactly 1 (single-flight under mutex)", got)
+		t.Fatalf("refreshCalls = %d, want exactly 1 (single-flight under tokenSem)", got)
 	}
 	for i := 0; i < workers; i++ {
 		if errs[i] != nil {
@@ -673,6 +676,29 @@ func TestConcurrentEnsureAccessToken(t *testing.T) {
 		}
 		if tokens[i] != "concurrent-token-1" {
 			t.Errorf("worker %d token = %q, want concurrent-token-1", i, tokens[i])
+		}
+	}
+
+	// Simulate N concurrent goroutines all failing with the same rejected token:
+	// only ONE refresh rotation must execute.
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tokens[idx], errs[idx] = s.ensureAccessToken(ctx, "concurrent-token-1")
+		}(i)
+	}
+	wg.Wait()
+
+	if got := refreshCalls.Load(); got != 2 {
+		t.Fatalf("refreshCalls after concurrent 401 retry = %d, want exactly 2", got)
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Errorf("retry worker %d error: %v", i, errs[i])
+		}
+		if tokens[i] != "concurrent-token-2" {
+			t.Errorf("retry worker %d token = %q, want concurrent-token-2", i, tokens[i])
 		}
 	}
 }

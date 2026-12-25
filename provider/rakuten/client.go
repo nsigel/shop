@@ -2,11 +2,13 @@ package rakuten
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/saucesteals/shop"
 )
@@ -64,7 +66,7 @@ func (s *Store) doBFFGuest(ctx context.Context, path string, reqBody any, featur
 // token. If the BFF rejects the token with HTTP 401/403 (or a feature-level
 // 401/403 error), it forces a single token refresh and retries once.
 func (s *Store) doBFFAuthed(ctx context.Context, path string, reqBody any, featureKey string, dest any) error {
-	token, err := s.ensureAccessToken(ctx, false)
+	token, err := s.ensureAccessToken(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -74,7 +76,7 @@ func (s *Store) doBFFAuthed(ctx context.Context, path string, reqBody any, featu
 		return err
 	}
 
-	token, refreshErr := s.ensureAccessToken(ctx, true)
+	token, refreshErr := s.ensureAccessToken(ctx, token)
 	if refreshErr != nil {
 		return refreshErr
 	}
@@ -115,16 +117,15 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+	body, err := readResponseBody(resp, "rakuten bff")
 	if err != nil {
-		return shop.Errorf(shop.ErrNetwork, "read rakuten bff response: %v", err)
-	}
-	if len(body) > maxResponseSize {
-		return shop.Errorf(shop.ErrStoreError, "rakuten bff response exceeds size limit")
+		return err
 	}
 
+	authed := bearerToken != ""
+
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
-		return mapBFFHTTPStatusError(resp.StatusCode, body)
+		return mapBFFHTTPStatusError(resp.StatusCode, body, authed)
 	}
 
 	var envelope bffEnvelopeResponse
@@ -138,7 +139,7 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 	}
 
 	if feature.Error != nil {
-		return mapBFFFeatureError(featureKey, feature.Error)
+		return mapBFFFeatureError(featureKey, feature.Error, authed)
 	}
 
 	if dest != nil {
@@ -154,10 +155,44 @@ func (s *Store) doBFF(ctx context.Context, baseURL, path, bearerToken string, re
 	return nil
 }
 
-func mapBFFHTTPStatusError(statusCode int, body []byte) *shop.Error {
+func readResponseBody(resp *http.Response, label string) ([]byte, error) {
+	var reader io.Reader = resp.Body
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, shop.Errorf(shop.ErrNetwork, "decode gzip %s response: %v", label, err)
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	default:
+		return nil, shop.Errorf(shop.ErrStoreError, "unsupported %s content encoding %q", label, resp.Header.Get("Content-Encoding"))
+	}
+
+	body, err := io.ReadAll(io.LimitReader(reader, maxResponseSize+1))
+	if err != nil {
+		return nil, shop.Errorf(shop.ErrNetwork, "read %s response: %v", label, err)
+	}
+	if len(body) > maxResponseSize {
+		return nil, shop.Errorf(shop.ErrStoreError, "%s response exceeds size limit", label)
+	}
+
+	return body, nil
+}
+
+func mapBFFHTTPStatusError(statusCode int, body []byte, authed bool) *shop.Error {
 	switch {
-	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
-		return shop.Errorf(shop.ErrAuthExpired, "rakuten bff auth expired (%d): %s", statusCode, truncateBody(body))
+	case statusCode == http.StatusUnauthorized:
+		if authed {
+			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff auth expired (%d)", statusCode)
+		}
+		return shop.Errorf(shop.ErrAuthRequired, "rakuten bff auth required (%d)", statusCode)
+	case statusCode == http.StatusForbidden:
+		if authed {
+			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff auth expired (%d)", statusCode)
+		}
+		return shop.Errorf(shop.ErrStoreError, "rakuten bff access forbidden (%d)", statusCode)
 	case statusCode == http.StatusNotFound:
 		return shop.Errorf(shop.ErrNotFound, "rakuten bff resource not found (%d)", statusCode)
 	case statusCode == http.StatusTooManyRequests:
@@ -171,7 +206,7 @@ func mapBFFHTTPStatusError(statusCode int, body []byte) *shop.Error {
 	}
 }
 
-func mapBFFFeatureError(featureKey string, bffErr *bffError) *shop.Error {
+func mapBFFFeatureError(featureKey string, bffErr *bffError, authed bool) *shop.Error {
 	msg := bffErr.Message
 	if bffErr.Detail != "" {
 		if msg != "" {
@@ -185,8 +220,16 @@ func mapBFFFeatureError(featureKey string, bffErr *bffError) *shop.Error {
 	}
 
 	switch {
-	case bffErr.Code == http.StatusUnauthorized || bffErr.Code == http.StatusForbidden:
-		return shop.Errorf(shop.ErrAuthExpired, "rakuten bff %s auth expired (%d): %s", featureKey, bffErr.Code, msg)
+	case bffErr.Code == http.StatusUnauthorized:
+		if authed {
+			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff %s auth expired (%d)", featureKey, bffErr.Code)
+		}
+		return shop.Errorf(shop.ErrAuthRequired, "rakuten bff %s auth required (%d)", featureKey, bffErr.Code)
+	case bffErr.Code == http.StatusForbidden:
+		if authed {
+			return shop.Errorf(shop.ErrAuthExpired, "rakuten bff %s auth expired (%d)", featureKey, bffErr.Code)
+		}
+		return shop.Errorf(shop.ErrStoreError, "rakuten bff %s forbidden (%d): %s", featureKey, bffErr.Code, msg)
 	case bffErr.Code == http.StatusNotFound:
 		return shop.Errorf(shop.ErrNotFound, "rakuten bff %s not found (%d): %s", featureKey, bffErr.Code, msg)
 	case bffErr.Code == http.StatusTooManyRequests:
@@ -204,11 +247,17 @@ func joinURL(base, path string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(path, "/")
 }
 
-// truncateBody caps response body text for inclusion in error messages.
+// truncateBody caps response body text for inclusion in error messages without
+// bisecting multi-byte UTF-8 runes.
 func truncateBody(b []byte) string {
 	if len(b) <= maxErrorBodyLen {
 		return string(b)
 	}
 
-	return string(b[:maxErrorBodyLen]) + "...(truncated)"
+	cut := maxErrorBodyLen
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+
+	return string(b[:cut]) + "...(truncated)"
 }

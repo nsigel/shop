@@ -1,6 +1,7 @@
 package rakuten
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/saucesteals/shop"
 )
@@ -340,8 +342,8 @@ func TestDoBFFGuestAndErrorMapping(t *testing.T) {
 			code     int
 			wantCode shop.ErrorCode
 		}{
-			{401, shop.ErrAuthExpired},
-			{403, shop.ErrAuthExpired},
+			{401, shop.ErrAuthRequired},
+			{403, shop.ErrStoreError},
 			{404, shop.ErrNotFound},
 			{429, shop.ErrRateLimited},
 			{400, shop.ErrInvalidInput},
@@ -377,7 +379,7 @@ func TestDoBFFGuestAndErrorMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("truncateBody caps at 256 bytes", func(t *testing.T) {
+	t.Run("truncateBody caps at 256 bytes without splitting UTF-8", func(t *testing.T) {
 		short := []byte("hello")
 		if got := truncateBody(short); got != "hello" {
 			t.Fatalf("truncateBody(short) = %q, want hello", got)
@@ -386,6 +388,43 @@ func TestDoBFFGuestAndErrorMapping(t *testing.T) {
 		got := truncateBody(long)
 		if !strings.HasSuffix(got, "...(truncated)") || len(got) != 256+len("...(truncated)") {
 			t.Fatalf("truncateBody(long) len=%d, suffix=%v", len(got), strings.HasSuffix(got, "...(truncated)"))
+		}
+		jp := []byte(strings.Repeat("楽天市場", 40)) // 4*3=12 bytes per repeat -> 480 bytes
+		gotJP := truncateBody(jp)
+		if !utf8.ValidString(gotJP) {
+			t.Fatalf("truncateBody(jp) produced invalid UTF-8: %q", gotJP)
+		}
+		if !strings.HasSuffix(gotJP, "...(truncated)") {
+			t.Fatalf("truncateBody(jp) missing suffix")
+		}
+	})
+
+	t.Run("gzip response decoding with DisableCompression transport", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(`{"status":"SUCCESS","body":{"feat":{"data":{"ok":true}}}}`))
+			_ = gz.Close()
+		}))
+		defer srv.Close()
+
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DisableCompression = true
+		s, err := New(t.TempDir(), &http.Client{Transport: tr})
+		if err != nil {
+			t.Fatalf("New() error: %v", err)
+		}
+		s.endpoints.guestBFFBaseURL = srv.URL + "/mobile-bff/"
+
+		var out struct {
+			OK bool `json:"ok"`
+		}
+		if err := s.doBFFGuest(context.Background(), "gz/", nil, "feat", &out); err != nil {
+			t.Fatalf("doBFFGuest gzip error: %v", err)
+		}
+		if !out.OK {
+			t.Fatal("expected ok=true from gzipped BFF response")
 		}
 	})
 

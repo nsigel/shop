@@ -133,11 +133,17 @@ func New(configDir string, client *http.Client) (*Store, error) {
 		}
 	}
 
+	// Never mutate a caller-supplied cookie jar or follow cross-origin redirects
+	// that could replay DPoP headers or POSTed token payloads.
+	client.Jar = nil
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 	s := &Store{
 		handle:    canonicalDomain,
 		configDir: configDir,
 		client:    client,
 		endpoints: defaultEndpoints(),
+		tokenSem:  make(chan struct{}, 1),
 		now:       time.Now,
 	}
 	s.cart = &cartImpl{store: s}
@@ -153,9 +159,12 @@ type Store struct {
 	endpoints endpoints
 	cart      *cartImpl
 
-	mu   sync.Mutex
-	auth *authState
-	now  func() time.Time
+	// tokenSem serializes /sso/token calls while respecting context cancellation
+	// so mu is never held across network I/O.
+	tokenSem chan struct{}
+
+	mu  sync.Mutex
+	now func() time.Time
 }
 
 func storeInfo() shop.StoreInfo {
