@@ -66,9 +66,9 @@ type cartUIControlLog struct {
 }
 
 type uiAPIMetaEnvelope struct {
-	ClientTabID string         `json:"clientTabId,omitempty"`
-	UIControl   *cartUIControl `json:"uiControl,omitempty"`
-	Error       *uiAPIError    `json:"error,omitempty"`
+	ClientTabID json.RawMessage `json:"clientTabId,omitempty"`
+	UIControl   json.RawMessage `json:"uiControl,omitempty"`
+	Error       json.RawMessage `json:"error,omitempty"`
 }
 
 type cartCheckoutUser struct {
@@ -402,13 +402,14 @@ func (cs *cartSession) doUIAPI(ctx context.Context, method, path string, body an
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		var meta uiAPIMetaEnvelope
 		if json.Unmarshal(trimmed, &meta) == nil {
-			if tid := extractClientTabID(meta.ClientTabID, meta.UIControl); tid != "" {
-				cs.tabID = tid
-			}
-			if meta.Error != nil && (strings.TrimSpace(meta.Error.ErrorType) != "" ||
-				strings.TrimSpace(meta.Error.ErrorCode) != "" ||
-				strings.TrimSpace(meta.Error.ErrorMessage) != "") {
-				return mapUIAPIError(resp.StatusCode, meta.Error)
+			cs.absorbTabIDFromMeta(&meta)
+			if len(meta.Error) > 0 {
+				var apiErr uiAPIError
+				if json.Unmarshal(meta.Error, &apiErr) == nil && (strings.TrimSpace(apiErr.ErrorType) != "" ||
+					strings.TrimSpace(apiErr.ErrorCode) != "" ||
+					strings.TrimSpace(apiErr.ErrorMessage) != "") {
+					return mapUIAPIError(resp.StatusCode, &apiErr)
+				}
 			}
 		}
 	}
@@ -429,10 +430,25 @@ func (cs *cartSession) absorbTabIDFromJSON(raw []byte) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '{' {
 		var meta uiAPIMetaEnvelope
 		if json.Unmarshal(trimmed, &meta) == nil {
-			if tid := extractClientTabID(meta.ClientTabID, meta.UIControl); tid != "" {
-				cs.tabID = tid
-			}
+			cs.absorbTabIDFromMeta(&meta)
 		}
+	}
+}
+
+func (cs *cartSession) absorbTabIDFromMeta(meta *uiAPIMetaEnvelope) {
+	var topLevel string
+	if len(meta.ClientTabID) > 0 {
+		_ = json.Unmarshal(meta.ClientTabID, &topLevel)
+	}
+	var ctrl *cartUIControl
+	if len(meta.UIControl) > 0 {
+		var c cartUIControl
+		if json.Unmarshal(meta.UIControl, &c) == nil {
+			ctrl = &c
+		}
+	}
+	if tid := extractClientTabID(topLevel, ctrl); tid != "" {
+		cs.tabID = tid
 	}
 }
 

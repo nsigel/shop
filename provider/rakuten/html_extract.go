@@ -273,6 +273,19 @@ func decodeJSStringBody(body string) (string, bool) {
 			sb.WriteRune(rune(v))
 			i += 3
 		case 'u':
+			if i+1 < len(body) && body[i+1] == '{' {
+				end := strings.IndexByte(body[i+2:], '}')
+				if end <= 0 {
+					return "", false
+				}
+				v, err := strconv.ParseUint(body[i+2:i+2+end], 16, 32)
+				if err != nil || v > utf8.MaxRune {
+					return "", false
+				}
+				sb.WriteRune(rune(v))
+				i += end + 3
+				continue
+			}
 			if i+5 > len(body) {
 				return "", false
 			}

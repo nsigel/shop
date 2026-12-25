@@ -723,7 +723,7 @@ func stripHTML(raw string) string {
 			}
 		case html.TextToken:
 			if skipDepth == 0 {
-				b.WriteString(html.UnescapeString(string(tokens.Text())))
+				b.Write(tokens.Text())
 			}
 		}
 	}

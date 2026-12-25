@@ -878,5 +878,17 @@ func TestPlaceOrderAndSecurityGuards(t *testing.T) {
 		if last := commits[len(commits)-1]; last.csrf != "csrf-rotated-3ds" || !strings.Contains(last.cookie, "tds-state=tx-888") {
 			t.Errorf("retry /order/commit missing persisted 3DS CSRF/cookie: csrf=%q cookie=%q", last.csrf, last.cookie)
 		}
+
+		// If state save fails during 3DS2 redirect, redirectUrl and stateSaveError are both surfaced.
+		cr2 := env.checkout(nil)
+		checkoutsDir := filepath.Join(env.store.configDir, "state", "rakuten.co.jp", "checkouts")
+		_ = os.Chmod(checkoutsDir, 0o500)
+		defer func() { _ = os.Chmod(checkoutsDir, 0o700) }()
+		env.onJSON("/order/commit", obj{"redirectUrl": "https://acs.cardissuer.example/3ds2/ro"})
+		_, err := env.store.PlaceOrder(ctx, cr2.CheckoutID)
+		se := assertErrCode(t, err, shop.ErrStoreError)
+		if se.Details["redirectUrl"] != "https://acs.cardissuer.example/3ds2/ro" || se.Details["requires3DS"] != true || se.Details["stateSaveError"] == "" {
+			t.Fatalf("read-only 3DS details = %+v", se.Details)
+		}
 	})
 }

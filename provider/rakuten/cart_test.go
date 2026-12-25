@@ -537,6 +537,66 @@ func TestCartRemoveAndTabIDPropagation(t *testing.T) {
 		}
 		_, err = env.store.Cart().Remove(ctx, "OL-1")
 		assertShopErrorCode(t, err, shop.ErrQuantityLimit)
+
+		// Non-quantity limit errors (e.g. CARD_LIMIT_EXCEEDED) must stay ErrStoreError.
+		env.onDelete = func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"error":{"errorType":"CARD_LIMIT_EXCEEDED","errorMessage":"card limit"}}`))
+		}
+		_, err = env.store.Cart().Remove(ctx, "OL-1")
+		assertShopErrorCode(t, err, shop.ErrStoreError)
+
+		// Post-delete refresh with nil checkoutUser must fail with ErrAuthExpired.
+		env.onCart = func(w http.ResponseWriter, _ *http.Request, call int) {
+			if call == 1 {
+				_, _ = w.Write([]byte(renderCartHTML(t, `{"checkoutUser":{"isLoggedIn":true},"uiControl":{"clientTabId":"T-1"},"shopDisplayOrder":{"cart":["400231"]},"shops":{"400231":{"shopId":400231}},"shopItems":{"400231":{"itemDisplayOrder":["OL-1"],"items":{"OL-1":{"orderLineId":"OL-1","itemId":10000209,"price":100,"quantity":1}}}}}`, "csrf-1")))
+				return
+			}
+			_, _ = w.Write([]byte(renderCartHTML(t, `{"shopDisplayOrder":{"cart":[]},"shopItems":{}}`, "csrf-2")))
+		}
+		env.onDelete = func(w http.ResponseWriter, _ *http.Request, _ int) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"error":false}`)) // non-object error must not break parsing
+		}
+		_, err = env.store.Cart().Remove(ctx, "OL-1")
+		assertShopErrorCode(t, err, shop.ErrAuthExpired)
+	})
+
+	t.Run("cookie security: rejects foreign domain, CRLF, and path-mismatched cookies", func(t *testing.T) {
+		env := newMockCartEnv(t)
+		// Also seed a corrupted persisted CheckoutCookie containing CRLF to ensure it is never sent.
+		auth, err := env.store.loadAuth()
+		if err != nil {
+			t.Fatalf("loadAuth: %v", err)
+		}
+		auth.CheckoutCookies = []storedCookie{
+			{Name: "badctl", Value: "abc\r\nX-Injected: 1", Domain: ".rakuten.co.jp", Path: "/"},
+		}
+		if err := env.store.saveAuth(auth); err != nil {
+			t.Fatalf("saveAuth: %v", err)
+		}
+		env.onCart = func(w http.ResponseWriter, r *http.Request, _ int) {
+			w.Header().Add("Set-Cookie", "evil=1; Domain=evil.example.com; Path=/")
+			w.Header().Add("Set-Cookie", "bad name=1; Path=/")
+			w.Header().Add("Set-Cookie", "scoped=only-other; Path=/other")
+			w.Header().Add("Set-Cookie", "ok=good; Path=/")
+			_, _ = w.Write([]byte(renderCartHTML(t, `{"checkoutUser":{"isLoggedIn":true},"error":false,"uiControl":{"clientTabId":"T-cookie-sec"},"shopDisplayOrder":{"cart":["400231"]},"shops":{"400231":{"shopId":400231}},"shopItems":{"400231":{"itemDisplayOrder":["OL-1"],"items":{"OL-1":{"orderLineId":"OL-1","itemId":10000209,"price":100,"quantity":1}}}}}`, "csrf-sec")))
+		}
+		var seenCookie, seenTab string
+		env.onDelete = func(w http.ResponseWriter, r *http.Request, _ int) {
+			seenCookie = r.Header.Get("Cookie")
+			seenTab = r.Header.Get("x-client-tab-id")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"shopDisplayOrder":{"cart":[]},"shopItems":{}}`))
+		}
+		if _, err := env.store.Cart().Remove(ctx, "OL-1"); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		if !strings.Contains(seenCookie, "ok=good") || strings.Contains(seenCookie, "evil=") ||
+			strings.Contains(seenCookie, "bad") || strings.Contains(seenCookie, "scoped=") || seenTab != "T-cookie-sec" {
+			t.Fatalf("cookie/tab leak or drop: cookie=%q tab=%q", seenCookie, seenTab)
+		}
 	})
 }
 
