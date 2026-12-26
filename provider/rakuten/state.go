@@ -49,24 +49,24 @@ type orderState struct {
 	PlacedAt     string      `json:"placedAt"`
 }
 
-// saveCheckout atomically persists a checkout session to disk (0600 permissions).
+func (s *Store) saveJSONState(ns, key, label string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return shop.Errorf(shop.ErrInternal, "marshal %s state: %v", label, err)
+	}
+	if err := config.SaveState(s.configDir, s.handle, ns, key, data); err != nil {
+		return shop.Errorf(shop.ErrConfigError, "save %s: %v", label, err)
+	}
+	return nil
+}
+
 func (s *Store) saveCheckout(state *checkoutState) error {
 	if state == nil || strings.TrimSpace(state.CheckoutID) == "" {
 		return shop.Errorf(shop.ErrInternal, "checkout state missing checkoutId")
 	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return shop.Errorf(shop.ErrInternal, "marshal checkout state: %v", err)
-	}
-	if err := config.SaveState(s.configDir, s.handle, nsCheckouts, state.CheckoutID, data); err != nil {
-		return shop.Errorf(shop.ErrConfigError, "save checkout: %v", err)
-	}
-
-	return nil
+	return s.saveJSONState(nsCheckouts, state.CheckoutID, "checkout", state)
 }
 
-// loadCheckout reads a persisted checkout session from disk.
 func (s *Store) loadCheckout(checkoutID string) (*checkoutState, error) {
 	raw, err := config.LoadState(s.configDir, s.handle, nsCheckouts, checkoutID)
 	if err != nil {
@@ -83,16 +83,13 @@ func (s *Store) loadCheckout(checkoutID string) (*checkoutState, error) {
 	if state.CheckoutID != checkoutID {
 		return nil, shop.Errorf(shop.ErrNotFound, "no checkout session for %s", checkoutID)
 	}
-
 	return &state, nil
 }
 
-// deleteCheckout removes a persisted checkout session.
 func (s *Store) deleteCheckout(checkoutID string) error {
 	return config.DeleteState(s.configDir, s.handle, nsCheckouts, checkoutID)
 }
 
-// saveOrder persists a placed order record to disk.
 func (s *Store) saveOrder(order *shop.Order, checkoutID string, orderNumbers []string) error {
 	state := orderState{
 		OrderID:      order.OrderID,
@@ -104,16 +101,7 @@ func (s *Store) saveOrder(order *shop.Order, checkoutID string, orderNumbers []s
 		total := order.Total
 		state.Total = &total
 	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return shop.Errorf(shop.ErrInternal, "marshal order state: %v", err)
-	}
-	if err := config.SaveState(s.configDir, s.handle, nsOrders, order.OrderID, data); err != nil {
-		return shop.Errorf(shop.ErrConfigError, "save order: %v", err)
-	}
-
-	return nil
+	return s.saveJSONState(nsOrders, order.OrderID, "order", state)
 }
 
 // computeCartHash computes a deterministic SHA-256 hex digest over the sorted
@@ -129,10 +117,8 @@ func computeCartHash(entries []shop.CartEntry) string {
 		}
 		tuples = append(tuples, fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", shopID, itemID, variantID, entry.Quantity, price))
 	}
-
 	slices.Sort(tuples)
 	sum := sha256.Sum256([]byte(strings.Join(tuples, "\n")))
-
 	return hex.EncodeToString(sum[:])
 }
 
@@ -142,7 +128,6 @@ func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) 
 		itemID = strconv.FormatInt(ref.ItemID, 10)
 		variantID = ref.VariantID
 	}
-
 	if attrs := entry.Product.Attributes; attrs != nil {
 		if shopID == "" || shopID == "0" {
 			shopID = formatAnyID(attrs["shopId"])
@@ -154,11 +139,9 @@ func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) 
 			variantID = formatAnyID(attrs["variantId"])
 		}
 	}
-
 	if itemID == "" || itemID == "0" {
 		itemID = strings.TrimSpace(entry.Product.ID)
 	}
-
 	return shopID, itemID, variantID
 }
 
@@ -178,11 +161,9 @@ func formatAnyID(v any) string {
 func generateCheckoutID(cartHash string) string {
 	var salt [16]byte
 	_, _ = rand.Read(salt[:])
-
 	h := sha256.New()
 	_, _ = h.Write([]byte(cartHash))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(salt[:])
-
 	return "rk_" + hex.EncodeToString(h.Sum(nil)[:12])
 }

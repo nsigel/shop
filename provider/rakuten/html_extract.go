@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"golang.org/x/net/html"
@@ -51,12 +49,9 @@ func extractInlineScripts(htmlSrc string) []string {
 			nt := z.Next()
 			if nt == html.TextToken {
 				sb.Write(z.Text())
-				continue
-			}
-			if nt == html.ErrorToken {
+			} else if nt == html.ErrorToken {
 				break
-			}
-			if nt == html.EndTagToken {
+			} else if nt == html.EndTagToken {
 				if endName, _ := z.TagName(); string(endName) == "script" {
 					break
 				}
@@ -79,15 +74,10 @@ func isExecutableJSMIME(mimeType string) bool {
 	}
 }
 
-func extractJSObjectLiteral(htmlSrc, varName string) ([]byte, error) {
-	return extractJSObjectLiteralFromScripts(extractInlineScripts(htmlSrc), varName)
-}
-
 func extractJSObjectLiteralFromScripts(scripts []string, varName string) ([]byte, error) {
 	if varName == "" {
 		return nil, fmt.Errorf("variable name is required")
 	}
-
 	var found []byte
 	var sawMalformed bool
 	for _, script := range scripts {
@@ -112,15 +102,10 @@ func extractJSObjectLiteralFromScripts(scripts []string, varName string) ([]byte
 	return nil, fmt.Errorf("%s not found in page", varName)
 }
 
-func extractJSStringLiteral(htmlSrc, varName string) (string, bool) {
-	return extractJSStringLiteralFromScripts(extractInlineScripts(htmlSrc), varName)
-}
-
 func extractJSStringLiteralFromScripts(scripts []string, varName string) (string, bool) {
 	if varName == "" {
 		return "", false
 	}
-
 	var found string
 	var ok bool
 	for _, script := range scripts {
@@ -197,8 +182,7 @@ func scanBalancedJSONObject(src string, start int) ([]byte, bool) {
 }
 
 // parseJSStringLiteral decodes a double- or single-quoted JS string literal
-// starting at src[start], using json.Unmarshal for standard double-quoted
-// strings and a lean decoder for single-quoted strings and JS-only escapes.
+// starting at src[start]. Standard double-quoted literals use json.Unmarshal.
 func parseJSStringLiteral(src string, start int) (string, bool) {
 	if start >= len(src) || (src[start] != '"' && src[start] != '\'') {
 		return "", false
@@ -208,11 +192,7 @@ func parseJSStringLiteral(src string, start int) (string, bool) {
 	for i := start + 1; i < len(src); i++ {
 		switch src[i] {
 		case '\\':
-			if i+2 < len(src) && src[i+1] == '\r' && src[i+2] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
+			i++
 		case '\n', '\r':
 			return "", false
 		case quote:
@@ -235,13 +215,8 @@ func parseJSStringLiteral(src string, start int) (string, bool) {
 }
 
 func decodeJSStringBody(body string) (string, bool) {
-	const (
-		escKeys = "bfnrtv0"
-		escVals = "\b\f\n\r\t\v\x00"
-	)
 	var sb strings.Builder
 	sb.Grow(len(body))
-
 	for i := 0; i < len(body); {
 		if body[i] != '\\' {
 			sb.WriteByte(body[i])
@@ -255,62 +230,25 @@ func decodeJSStringBody(body string) (string, bool) {
 		case '\'', '"', '\\', '/':
 			sb.WriteByte(ch)
 			i++
-		case '\n':
+		case 'b', 'f', 'n', 'r', 't':
+			const vals = "\b\f\n\r\t"
+			sb.WriteByte(vals[strings.IndexByte("bfnrt", ch)])
 			i++
-		case '\r':
-			i++
-			if i < len(body) && body[i] == '\n' {
-				i++
+		case 'x', 'u':
+			n := 2
+			if ch == 'u' {
+				n = 4
 			}
-		case 'x':
-			if i+3 > len(body) {
+			if i+1+n > len(body) {
 				return "", false
 			}
-			v, err := strconv.ParseUint(body[i+1:i+3], 16, 8)
+			v, err := strconv.ParseUint(body[i+1:i+1+n], 16, 16)
 			if err != nil {
 				return "", false
 			}
 			sb.WriteRune(rune(v))
-			i += 3
-		case 'u':
-			if i+1 < len(body) && body[i+1] == '{' {
-				end := strings.IndexByte(body[i+2:], '}')
-				if end <= 0 {
-					return "", false
-				}
-				v, err := strconv.ParseUint(body[i+2:i+2+end], 16, 32)
-				if err != nil || v > utf8.MaxRune {
-					return "", false
-				}
-				sb.WriteRune(rune(v))
-				i += end + 3
-				continue
-			}
-			if i+5 > len(body) {
-				return "", false
-			}
-			v, err := strconv.ParseUint(body[i+1:i+5], 16, 16)
-			if err != nil {
-				return "", false
-			}
-			r1 := rune(v)
-			i += 5
-			if utf16.IsSurrogate(r1) && i+6 <= len(body) && body[i] == '\\' && body[i+1] == 'u' {
-				if v2, err2 := strconv.ParseUint(body[i+2:i+6], 16, 16); err2 == nil {
-					if dec := utf16.DecodeRune(r1, rune(v2)); dec != unicode.ReplacementChar {
-						sb.WriteRune(dec)
-						i += 6
-						continue
-					}
-				}
-			}
-			sb.WriteRune(r1)
+			i += 1 + n
 		default:
-			if idx := strings.IndexByte(escKeys, ch); idx >= 0 {
-				sb.WriteByte(escVals[idx])
-				i++
-				continue
-			}
 			r, size := utf8.DecodeRuneInString(body[i:])
 			sb.WriteRune(r)
 			i += size

@@ -113,8 +113,7 @@ func (s *Store) resolveCheckoutNavigationURL(ctx context.Context, sess *checkout
 	if rawTarget == "" {
 		return "", shop.Errorf(shop.ErrStoreError, "empty rakuten checkout navigation target")
 	}
-	cs := sess.cs
-	cartOrigin := cs.cartOrigin
+	cartOrigin := sess.cs.cartOrigin
 	if cartOrigin == nil {
 		var err error
 		if cartOrigin, err = url.Parse(s.endpoints.cartBaseURL); err != nil {
@@ -144,7 +143,7 @@ func (s *Store) resolveCheckoutNavigationURL(ctx context.Context, sess *checkout
 			s.handle,
 		).WithDetails(map[string]any{"checkoutAuthUrl": targetURL.String()})
 	}
-	if !cs.isAllowedRedirect(cartOrigin, targetURL) {
+	if !sess.cs.isAllowedRedirect(cartOrigin, targetURL) {
 		return "", shop.Errorf(shop.ErrStoreError, "rakuten checkout redirect to untrusted host %q", targetURL.Host)
 	}
 	return targetURL.String(), nil
@@ -355,7 +354,7 @@ func isCompletePath(p string) bool {
 
 func (s *Store) applyCheckoutOpts(ctx context.Context, sess *checkoutSession, opts *shop.CheckoutOpts) error {
 	// Follow Rakuten's Step 2 -> 3 -> 4 wizard order: Address -> Payment -> ShippingMethod -> Coupon.
-	steps := []struct {
+	steps := [...]struct {
 		val string
 		fn  func(context.Context, *checkoutSession, string) error
 	}{
@@ -412,15 +411,31 @@ func (s *Store) applyAddressOpt(ctx context.Context, sess *checkoutSession, addr
 	return nil
 }
 
+// applyShippingOpt selects a shipping method. rawOpt accepts "<methodId>",
+// "<methodId>:<carrierId>" (targeting primaryShopID), or
+// "<shopId>:<methodId>:<carrierId>" for multi-shop carts.
 func (s *Store) applyShippingOpt(ctx context.Context, sess *checkoutSession, rawOpt string) error {
-	methodID, carrierID, err := resolveShippingOption(sess.step1.ShopShippingMethods[sess.primaryShopID], rawOpt)
+	shopID := sess.primaryShopID
+	optSpec := rawOpt
+	if parts := strings.Split(rawOpt, ":"); len(parts) == 3 {
+		shopID = strings.TrimSpace(parts[0])
+		if shopID == "" {
+			return shop.Errorf(shop.ErrInvalidInput, "invalid shipping option %q: expected <shopId>:<methodId>:<carrierId>", rawOpt)
+		}
+		if len(sess.shopIDs) > 0 && !slices.Contains(sess.shopIDs, shopID) {
+			return shop.Errorf(shop.ErrNotFound, "shop %q not in checkout session", shopID)
+		}
+		optSpec = parts[1] + ":" + parts[2]
+	}
+
+	methodID, carrierID, err := resolveShippingOption(sess.step1.ShopShippingMethods[shopID], optSpec, rawOpt)
 	if err != nil {
 		return err
 	}
 
 	reqBody := shippingMethodSubmitRequest{
 		SelectedShippingMethods: map[string]shippingMethodSelection{
-			sess.primaryShopID: {MethodID: methodID, CarrierID: carrierID},
+			shopID: {MethodID: methodID, CarrierID: carrierID},
 		},
 	}
 	resp, navState, err := s.submitStep1Mutation(ctx, sess, http.MethodPost, "/shipping-method/submit", reqBody)
@@ -429,28 +444,28 @@ func (s *Store) applyShippingOpt(ctx context.Context, sess *checkoutSession, raw
 	}
 
 	hasSel := func(st *step1StatePayload) bool {
-		return st != nil && st.ShopShippingMethods[sess.primaryShopID].SelectedShippingMethod != nil
+		return st != nil && st.ShopShippingMethods[shopID].SelectedShippingMethod != nil
 	}
 	if !hasSel(&resp.step1StatePayload) && !hasSel(navState) {
 		if sess.step1.ShopShippingMethods == nil {
 			sess.step1.ShopShippingMethods = make(map[string]step1ShopShippingMethod)
 		}
-		sm := sess.step1.ShopShippingMethods[sess.primaryShopID]
+		sm := sess.step1.ShopShippingMethods[shopID]
 		sm.SelectedShippingMethod = &step1SelectedShippingMethod{MethodID: flexInt(methodID), CarrierID: flexInt(carrierID)}
-		sess.step1.ShopShippingMethods[sess.primaryShopID] = sm
+		sess.step1.ShopShippingMethods[shopID] = sm
 	}
 	return nil
 }
 
-func resolveShippingOption(sm step1ShopShippingMethod, rawOpt string) (methodID, carrierID int, err error) {
-	mStr, cStr, hasColon := strings.Cut(rawOpt, ":")
+func resolveShippingOption(sm step1ShopShippingMethod, optSpec, rawOpt string) (methodID, carrierID int, err error) {
+	mStr, cStr, hasColon := strings.Cut(optSpec, ":")
 	m, mErr := strconv.Atoi(strings.TrimSpace(mStr))
 	c, cErr := 0, error(nil)
 	if hasColon {
 		c, cErr = strconv.Atoi(strings.TrimSpace(cStr))
 	}
 	if mErr != nil || cErr != nil || m <= 0 || c < 0 {
-		return 0, 0, shop.Errorf(shop.ErrInvalidInput, "invalid shipping option %q: expected <methodId>:<carrierId> or <methodId>", rawOpt)
+		return 0, 0, shop.Errorf(shop.ErrInvalidInput, "invalid shipping option %q: expected <methodId>:<carrierId>, <methodId>, or <shopId>:<methodId>:<carrierId>", rawOpt)
 	}
 	if len(sm.ShippingMethodDetails) > 0 {
 		for _, d := range sm.ShippingMethodDetails {
@@ -620,12 +635,11 @@ func (s *Store) persistProfileFromOrdererBestEffort(expectedSessionID string, in
 	email := strings.TrimSpace(info.EmailAddress)
 	var name string
 	if info.BillingAddress != nil {
-		name = strings.TrimSpace(strings.TrimSpace(info.BillingAddress.LastName) + " " + strings.TrimSpace(info.BillingAddress.FirstName))
+		name = joinNonEmpty(" ", info.BillingAddress.LastName, info.BillingAddress.FirstName)
 	}
 	if email == "" && name == "" {
 		return
 	}
-
 	s.updateAuthIfSessionMatches(expectedSessionID, func(latest *authState) bool {
 		changed := false
 		if latest.Email == "" && email != "" {
@@ -638,6 +652,25 @@ func (s *Store) persistProfileFromOrdererBestEffort(expectedSessionID string, in
 		}
 		return changed
 	})
+}
+
+func mergeMap[V any](dst *map[string]V, src map[string]V, merge func(prev, cur V) V) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[string]V, len(src))
+	}
+	if merge == nil {
+		maps.Copy(*dst, src)
+		return
+	}
+	for k, v := range src {
+		if prev, ok := (*dst)[k]; ok {
+			v = merge(prev, v)
+		}
+		(*dst)[k] = v
+	}
 }
 
 func mergeStep1State(dst, src *step1StatePayload) {
@@ -658,28 +691,16 @@ func mergeStep1State(dst, src *step1StatePayload) {
 	if src.RequiredUserToDecide != nil {
 		dst.RequiredUserToDecide = src.RequiredUserToDecide
 	}
-	if len(src.ShopItemSubtotals) > 0 {
-		if dst.ShopItemSubtotals == nil {
-			dst.ShopItemSubtotals = make(map[string]step1ShopItemSubtotal, len(src.ShopItemSubtotals))
+	mergeMap(&dst.ShopItemSubtotals, src.ShopItemSubtotals, nil)
+	mergeMap(&dst.ShopShippingMethods, src.ShopShippingMethods, func(prev, cur step1ShopShippingMethod) step1ShopShippingMethod {
+		if len(cur.ShippingMethodDetails) == 0 {
+			cur.ShippingMethodDetails = prev.ShippingMethodDetails
 		}
-		maps.Copy(dst.ShopItemSubtotals, src.ShopItemSubtotals)
-	}
-	if len(src.ShopShippingMethods) > 0 {
-		if dst.ShopShippingMethods == nil {
-			dst.ShopShippingMethods = make(map[string]step1ShopShippingMethod, len(src.ShopShippingMethods))
+		if cur.SelectedShippingMethod == nil {
+			cur.SelectedShippingMethod = prev.SelectedShippingMethod
 		}
-		for k, v := range src.ShopShippingMethods {
-			if prev, ok := dst.ShopShippingMethods[k]; ok {
-				if len(v.ShippingMethodDetails) == 0 {
-					v.ShippingMethodDetails = prev.ShippingMethodDetails
-				}
-				if v.SelectedShippingMethod == nil {
-					v.SelectedShippingMethod = prev.SelectedShippingMethod
-				}
-			}
-			dst.ShopShippingMethods[k] = v
-		}
-	}
+		return cur
+	})
 	if src.ShippingInfo != nil {
 		if dst.ShippingInfo == nil {
 			dst.ShippingInfo = src.ShippingInfo
@@ -696,38 +717,26 @@ func mergeStep1State(dst, src *step1StatePayload) {
 		if dst.PaymentInfo == nil {
 			dst.PaymentInfo = &step1PaymentInfo{}
 		}
-		if len(src.PaymentInfo.ShopPayments) > 0 {
-			if dst.PaymentInfo.ShopPayments == nil {
-				dst.PaymentInfo.ShopPayments = make(map[string]step1ShopPayment, len(src.PaymentInfo.ShopPayments))
+		mergeMap(&dst.PaymentInfo.ShopPayments, src.PaymentInfo.ShopPayments, func(prev, cur step1ShopPayment) step1ShopPayment {
+			if cur.SelectedPaymentMethod == nil {
+				cur.SelectedPaymentMethod = prev.SelectedPaymentMethod
 			}
-			for k, v := range src.PaymentInfo.ShopPayments {
-				if prev, ok := dst.PaymentInfo.ShopPayments[k]; ok {
-					if v.SelectedPaymentMethod == nil {
-						v.SelectedPaymentMethod = prev.SelectedPaymentMethod
-					}
-					if len(v.Payments) == 0 {
-						v.Payments = prev.Payments
-					}
-					if len(v.PaymentDisplayOrder) == 0 {
-						v.PaymentDisplayOrder = prev.PaymentDisplayOrder
-					}
-					if len(v.PaymentCategories) == 0 {
-						v.PaymentCategories = prev.PaymentCategories
-					}
-				}
-				dst.PaymentInfo.ShopPayments[k] = v
+			if len(cur.Payments) == 0 {
+				cur.Payments = prev.Payments
 			}
-		}
+			if len(cur.PaymentDisplayOrder) == 0 {
+				cur.PaymentDisplayOrder = prev.PaymentDisplayOrder
+			}
+			if len(cur.PaymentCategories) == 0 {
+				cur.PaymentCategories = prev.PaymentCategories
+			}
+			return cur
+		})
 		if src.PaymentInfo.UserCreditCards != nil {
 			dst.PaymentInfo.UserCreditCards = src.PaymentInfo.UserCreditCards
 		}
 	}
-	if len(src.ShopCoupons) > 0 {
-		if dst.ShopCoupons == nil {
-			dst.ShopCoupons = make(map[string][]step1Coupon, len(src.ShopCoupons))
-		}
-		maps.Copy(dst.ShopCoupons, src.ShopCoupons)
-	}
+	mergeMap(&dst.ShopCoupons, src.ShopCoupons, nil)
 	if src.PointsUsage != nil {
 		dst.PointsUsage = src.PointsUsage
 	}
@@ -741,6 +750,27 @@ func mergeStep1State(dst, src *step1StatePayload) {
 
 // --- Mappers ---
 
+func joinNonEmpty(sep string, parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, sep)
+}
+
+func lookupPrimaryShop[V any](m map[string]V, primaryShopID string) (V, bool) {
+	var zero V
+	if len(m) == 0 {
+		return zero, false
+	}
+	if v, ok := m[primaryShopID]; ok {
+		return v, true
+	}
+	return m[slices.Sorted(maps.Keys(m))[0]], true
+}
+
 func mapStep1Addresses(info *step1ShippingInfo) []shop.Address {
 	if info == nil || len(info.ShippingAddresses) == 0 {
 		return []shop.Address{}
@@ -748,38 +778,24 @@ func mapStep1Addresses(info *step1ShippingInfo) []shop.Address {
 	order := orderedMapKeys(info.ShippingAddresses, info.ShippingAddressesDisplayOrder, nil)
 	out := make([]shop.Address, len(order))
 	for i, id := range order {
-		out[i] = mapStep1Address(id, info.ShippingAddresses[id])
+		a := info.ShippingAddresses[id]
+		state := prefectureName(string(a.PrefectureID))
+		city, street, postal := strings.TrimSpace(a.City), strings.TrimSpace(a.Street), strings.TrimSpace(a.PostalCode)
+		out[i] = shop.Address{
+			ID:         id,
+			Label:      joinNonEmpty(" ", postal, state, city, street),
+			Name:       joinNonEmpty(" ", a.LastName, a.FirstName),
+			Line1:      street,
+			Line2:      strings.TrimSpace(a.Building),
+			City:       city,
+			State:      state,
+			PostalCode: postal,
+			Country:    cmp.Or(strings.TrimSpace(a.CountryCode), "JP"),
+			Phone:      joinNonEmpty("-", a.TelFirst, a.TelSecond, a.TelLast),
+			IsDefault:  a.DefaultAddress,
+		}
 	}
 	return out
-}
-
-func mapStep1Address(id string, a step1ShippingAddress) shop.Address {
-	state := prefectureName(string(a.PrefectureID))
-	city, street, postal := strings.TrimSpace(a.City), strings.TrimSpace(a.Street), strings.TrimSpace(a.PostalCode)
-
-	joinNonEmpty := func(sep string, parts ...string) string {
-		var out []string
-		for _, p := range parts {
-			if p = strings.TrimSpace(p); p != "" {
-				out = append(out, p)
-			}
-		}
-		return strings.Join(out, sep)
-	}
-
-	return shop.Address{
-		ID:         id,
-		Label:      joinNonEmpty(" ", postal, state, city, street),
-		Name:       joinNonEmpty(" ", a.LastName, a.FirstName),
-		Line1:      street,
-		Line2:      strings.TrimSpace(a.Building),
-		City:       city,
-		State:      state,
-		PostalCode: postal,
-		Country:    cmp.Or(strings.TrimSpace(a.CountryCode), "JP"),
-		Phone:      joinNonEmpty("-", a.TelFirst, a.TelSecond, a.TelLast),
-		IsDefault:  a.DefaultAddress,
-	}
 }
 
 func selectStep1ShippingAddress(info *step1ShippingInfo) *shop.Address {
@@ -805,9 +821,9 @@ func mapStep1PaymentMethods(info *step1PaymentInfo, primaryShopID string) []shop
 		return []shop.PaymentMethod{}
 	}
 
-	shopPay := lookupShopPayment(info, primaryShopID)
+	shopPay, hasShopPay := lookupPrimaryShop(info.ShopPayments, primaryShopID)
 	var selectedPayID, selectedCardID string
-	if shopPay != nil && shopPay.SelectedPaymentMethod != nil {
+	if hasShopPay && shopPay.SelectedPaymentMethod != nil {
 		selectedPayID = strings.TrimSpace(string(shopPay.SelectedPaymentMethod.PaymentID))
 		selectedCardID = strings.TrimSpace(string(shopPay.SelectedPaymentMethod.CreditCardID))
 	}
@@ -820,7 +836,7 @@ func mapStep1PaymentMethods(info *step1PaymentInfo, primaryShopID string) []shop
 		}
 	}
 
-	if shopPay != nil && len(shopPay.Payments) > 0 {
+	if hasShopPay && len(shopPay.Payments) > 0 {
 		displayOrder := shopPay.PaymentDisplayOrder
 		if len(displayOrder) == 0 {
 			for _, cat := range shopPay.PaymentCategories {
@@ -834,17 +850,6 @@ func mapStep1PaymentMethods(info *step1PaymentInfo, primaryShopID string) []shop
 		}
 	}
 	return methods
-}
-
-func lookupShopPayment(info *step1PaymentInfo, primaryShopID string) *step1ShopPayment {
-	if info == nil || len(info.ShopPayments) == 0 {
-		return nil
-	}
-	if sp, ok := info.ShopPayments[primaryShopID]; ok {
-		return &sp
-	}
-	sp := info.ShopPayments[slices.Sorted(maps.Keys(info.ShopPayments))[0]]
-	return &sp
 }
 
 func mapStep1CreditCard(cardID string, card step1CreditCard, isDefault bool) shop.PaymentMethod {
@@ -865,15 +870,21 @@ func mapStep1CreditCard(cardID string, card step1CreditCard, isDefault bool) sho
 }
 
 func mapStep1ShopPaymentMethod(payID string, def step1PaymentMethodDef, isDefault bool) shop.PaymentMethod {
-	pmType, fallbackLabel := mapPaymentMethodID(payID)
+	pmType, fallbackLabel := "other", "Payment Method "+payID
+	if meta, ok := paymentMethodMeta[payID]; ok {
+		pmType, fallbackLabel = meta[0], meta[1]
+	}
 	return shop.PaymentMethod{
 		ID: "method:" + payID, Type: pmType, Label: cmp.Or(strings.TrimSpace(def.PaymentName), fallbackLabel), IsDefault: isDefault,
 	}
 }
 
 func selectStep1PaymentMethod(info *step1PaymentInfo, primaryShopID string) *shop.PaymentMethod {
-	shopPay := lookupShopPayment(info, primaryShopID)
-	if shopPay == nil || shopPay.SelectedPaymentMethod == nil {
+	if info == nil {
+		return nil
+	}
+	shopPay, ok := lookupPrimaryShop(info.ShopPayments, primaryShopID)
+	if !ok || shopPay.SelectedPaymentMethod == nil {
 		return nil
 	}
 	payID := strings.TrimSpace(string(shopPay.SelectedPaymentMethod.PaymentID))
@@ -906,13 +917,6 @@ func creditCardBrand(brandID int, brandName string) string {
 		return cardBrands[brandID]
 	}
 	return "Card"
-}
-
-func mapPaymentMethodID(payID string) (string, string) {
-	if meta, ok := paymentMethodMeta[payID]; ok {
-		return meta[0], meta[1]
-	}
-	return "other", "Payment Method " + payID
 }
 
 // parseCardExpiry parses "MM/YY", "MM/YYYY", "YYYY/MM", "YYYY-MM", "MM-YY",
@@ -951,18 +955,10 @@ func parseCardExpiry(raw string) (month, year int) {
 	return m, y
 }
 
-func mapStep1ShippingOptions(info map[string]step1ShopShippingMethod, primaryShopID string) ([]shop.ShippingOption, *shop.ShippingOption) {
-	if len(info) == 0 {
-		return nil, nil
-	}
-	sm, ok := info[primaryShopID]
-	if !ok {
-		sm = info[slices.Sorted(maps.Keys(info))[0]]
-	}
+func mapShopShippingMethodOptions(sm step1ShopShippingMethod, idPrefix string) ([]shop.ShippingOption, *shop.ShippingOption) {
 	if len(sm.ShippingMethodDetails) == 0 {
 		return nil, nil
 	}
-
 	opts := make([]shop.ShippingOption, len(sm.ShippingMethodDetails))
 	var selected *shop.ShippingOption
 	for i, d := range sm.ShippingMethodDetails {
@@ -970,7 +966,7 @@ func mapStep1ShippingOptions(info map[string]step1ShopShippingMethod, primarySho
 			sm.SelectedShippingMethod.MethodID == d.MethodID &&
 			sm.SelectedShippingMethod.CarrierID == d.CarrierID
 		opts[i] = shop.ShippingOption{
-			ID:        fmt.Sprintf("%d:%d", int(d.MethodID), int(d.CarrierID)),
+			ID:        fmt.Sprintf("%s%d:%d", idPrefix, int(d.MethodID), int(d.CarrierID)),
 			Label:     cmp.Or(strings.TrimSpace(d.MethodDisplayName), fmt.Sprintf("Method %d", int(d.MethodID))),
 			Price:     jpyMoney(int64(d.Fee)),
 			IsDefault: isSel,
@@ -981,6 +977,14 @@ func mapStep1ShippingOptions(info map[string]step1ShopShippingMethod, primarySho
 		}
 	}
 	return opts, selected
+}
+
+func mapStep1ShippingOptions(info map[string]step1ShopShippingMethod, primaryShopID string) ([]shop.ShippingOption, *shop.ShippingOption) {
+	sm, ok := lookupPrimaryShop(info, primaryShopID)
+	if !ok {
+		return nil, nil
+	}
+	return mapShopShippingMethodOptions(sm, "")
 }
 
 func mapStep1CheckoutResult(checkoutID string, sess *checkoutSession) *shop.CheckoutResult {
@@ -1108,6 +1112,17 @@ func collectStep1Attributes(step1 *step1StatePayload, shopIDs []string, pointsEa
 		}
 		if len(available) > 0 {
 			attrs["availableCoupons"] = available
+		}
+	}
+	if step1 != nil && len(shopIDs) > 1 && len(step1.ShopShippingMethods) > 0 {
+		perShop := make(map[string][]shop.ShippingOption)
+		for _, sid := range shopIDs {
+			if opts, _ := mapShopShippingMethodOptions(step1.ShopShippingMethods[sid], sid+":"); len(opts) > 0 {
+				perShop[sid] = opts
+			}
+		}
+		if len(perShop) > 0 {
+			attrs["shopShippingOptions"] = perShop
 		}
 	}
 	if len(attrs) == 0 {

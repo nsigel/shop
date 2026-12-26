@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"golang.org/x/net/html"
 )
 
 const (
@@ -94,7 +92,7 @@ type step1UIControl struct {
 }
 
 // step1Decisions unmarshals requiredUserToDecide whether the server sends a
-// string slice, a map of booleans/objects, or a single string.
+// string slice, a map of flags/values, or a single string.
 type step1Decisions []string
 
 func (d *step1Decisions) UnmarshalJSON(data []byte) error {
@@ -103,28 +101,20 @@ func (d *step1Decisions) UnmarshalJSON(data []byte) error {
 		*d = nil
 		return nil
 	}
-
 	switch b[0] {
 	case '[':
-		var arr []flexString
-		if err := json.Unmarshal(b, &arr); err == nil {
-			out := make([]string, 0, len(arr))
-			for _, v := range arr {
-				if s := strings.TrimSpace(string(v)); s != "" {
-					out = append(out, s)
-				}
-			}
-			*d = out
-			return nil
-		}
-		var rawArr []any
-		if err := json.Unmarshal(b, &rawArr); err != nil {
+		var raw []any
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		if err := dec.Decode(&raw); err != nil {
 			return err
 		}
-		var out []string
-		for _, item := range rawArr {
-			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
-				out = append(out, s)
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if item != nil {
+				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+					out = append(out, s)
+				}
 			}
 		}
 		*d = out
@@ -304,11 +294,11 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 			*out = append(*out, s)
 		}
 	case '[':
-		var rawList []json.RawMessage
-		if err := json.Unmarshal(b, &rawList); err != nil {
+		var list []json.RawMessage
+		if err := json.Unmarshal(b, &list); err != nil {
 			return err
 		}
-		for _, item := range rawList {
+		for _, item := range list {
 			if err := collectMessageTexts(item, depth+1, out); err != nil {
 				return err
 			}
@@ -319,10 +309,10 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 			return err
 		}
 		// Leaf message records: emit only the message text, never sibling metadata.
-		isLeafMsg := false
-		for _, field := range []string{"message", "text", "description", "errorMessage"} {
+		isLeaf := false
+		for _, field := range [...]string{"message", "text", "description", "errorMessage"} {
 			if trimmed := bytes.TrimSpace(obj[field]); len(trimmed) > 0 && trimmed[0] == '"' {
-				isLeafMsg = true
+				isLeaf = true
 				var s string
 				if json.Unmarshal(trimmed, &s) == nil {
 					if s = sanitizeCheckoutWarning(s); s != "" {
@@ -332,22 +322,18 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 				}
 			}
 		}
-		if isLeafMsg {
+		if isLeaf {
 			return nil
 		}
-		// Rakuten feature message cards: {"level": "info", "ellipsis": false, "messages": [...]}.
 		if msgs := bytes.TrimSpace(obj["messages"]); len(msgs) > 0 && msgs[0] == '[' {
 			return collectMessageTexts(msgs, depth+1, out)
 		}
-		// Recurse only into nested containers (arrays/objects), skipping stray
-		// scalar metadata strings (level/type/icon/url/title/code/id/status).
+		// Recurse only into nested containers, skipping stray scalar metadata.
 		for _, k := range slices.Sorted(maps.Keys(obj)) {
-			val := bytes.TrimSpace(obj[k])
-			if len(val) == 0 || (val[0] != '[' && val[0] != '{') {
-				continue
-			}
-			if err := collectMessageTexts(val, depth+1, out); err != nil {
-				return err
+			if val := bytes.TrimSpace(obj[k]); len(val) > 0 && (val[0] == '[' || val[0] == '{') {
+				if err := collectMessageTexts(val, depth+1, out); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -358,55 +344,18 @@ func collectMessageTexts(raw json.RawMessage, depth int, out *[]string) error {
 // collapses whitespace, drops empty/URL-only strings, and caps verbose shop
 // policy walls so CLI JSON and --text warnings remain scannable.
 func sanitizeCheckoutWarning(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	text := strings.TrimSpace(raw)
+	if text == "" {
 		return ""
 	}
-	var text string
-	if strings.ContainsAny(raw, "<&") {
-		var sb strings.Builder
-		tok := html.NewTokenizer(strings.NewReader(raw))
-		skipDepth := 0
-		for {
-			tt := tok.Next()
-			if tt == html.ErrorToken {
-				break
-			}
-			switch tt {
-			case html.StartTagToken:
-				name, _ := tok.TagName()
-				if bytes.EqualFold(name, []byte("script")) || bytes.EqualFold(name, []byte("style")) {
-					skipDepth++
-				} else if bytes.EqualFold(name, []byte("br")) || bytes.EqualFold(name, []byte("p")) {
-					sb.WriteByte(' ')
-				}
-			case html.SelfClosingTagToken:
-				name, _ := tok.TagName()
-				if bytes.EqualFold(name, []byte("br")) {
-					sb.WriteByte(' ')
-				}
-			case html.EndTagToken:
-				name, _ := tok.TagName()
-				if (bytes.EqualFold(name, []byte("script")) || bytes.EqualFold(name, []byte("style"))) && skipDepth > 0 {
-					skipDepth--
-				}
-			case html.TextToken:
-				if skipDepth == 0 {
-					sb.Write(tok.Text())
-				}
-			}
-		}
-		text = sb.String()
-	} else {
-		text = raw
+	if strings.ContainsAny(text, "<&") {
+		text = stripHTML(text)
 	}
-
 	text = strings.Join(strings.Fields(text), " ")
 	if text == "" || strings.HasPrefix(text, "http://") || strings.HasPrefix(text, "https://") {
 		return ""
 	}
-	runes := []rune(text)
-	if len(runes) > maxWarningRunes {
+	if runes := []rune(text); len(runes) > maxWarningRunes {
 		return strings.TrimSpace(string(runes[:maxWarningRunes-1])) + "…"
 	}
 	return text

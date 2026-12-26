@@ -142,8 +142,10 @@ func (s *Store) bootstrapCartSession(ctx context.Context) (*cartSession, *cartSt
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return s.loadCartStateWithRefresh(ctx, s.newCartSession(auth, true), auth)
+}
 
-	cs := s.newCartSession(auth, true)
+func (s *Store) loadCartStateWithRefresh(ctx context.Context, cs *cartSession, auth *authState) (*cartSession, *cartStatePayload, *authState, error) {
 	state, err := cs.loadCartState(ctx)
 	if err == nil && state.isLoggedIn() {
 		return cs, state, auth, nil
@@ -156,7 +158,6 @@ func (s *Store) bootstrapCartSession(ctx context.Context) (*cartSession, *cartSt
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
 	cs = s.newCartSession(auth, false)
 	state, err = cs.loadCartState(ctx)
 	if err != nil {
@@ -171,20 +172,13 @@ func (s *Store) bootstrapCartSession(ctx context.Context) (*cartSession, *cartSt
 func (s *Store) initCartSession(tabID string) *cartSession {
 	cartOrigin, _ := url.Parse(s.endpoints.cartBaseURL)
 	apiOrigin, _ := url.Parse(s.endpoints.checkoutAPIBaseURL)
-	var bases []*url.URL
-	if cartOrigin != nil && cartOrigin.Host != "" {
-		bases = append(bases, cartOrigin)
-	}
-	if apiOrigin != nil && apiOrigin.Host != "" {
-		bases = append(bases, apiOrigin)
-	}
 	return &cartSession{
 		store:        s,
 		cookies:      make(map[cookieKey]sessionCookie),
 		tabID:        tabID,
 		cartOrigin:   cartOrigin,
 		apiOrigin:    apiOrigin,
-		allowedBases: bases,
+		allowedBases: s.allowedCheckoutBases(),
 	}
 }
 
@@ -207,7 +201,6 @@ func (s *Store) restoreCartSession(saved *checkoutState) *cartSession {
 	cs := s.initCartSession(saved.TabID)
 	cs.csrfToken = saved.CSRFToken
 	cs.lastPageURL = saved.LastPageURL
-
 	now := s.now()
 	for _, c := range saved.Cookies {
 		if !isStoredCookieExpired(c.Expires, now) {
@@ -432,9 +425,8 @@ func (cs *cartSession) doUIAPI(ctx context.Context, method, path string, body an
 			cs.absorbTabIDFromMeta(&meta)
 			if len(meta.Error) > 0 {
 				var apiErr uiAPIError
-				if json.Unmarshal(meta.Error, &apiErr) == nil && (strings.TrimSpace(apiErr.ErrorType) != "" ||
-					strings.TrimSpace(apiErr.ErrorCode) != "" ||
-					strings.TrimSpace(apiErr.ErrorMessage) != "") {
+				if json.Unmarshal(meta.Error, &apiErr) == nil &&
+					cmp.Or(strings.TrimSpace(apiErr.ErrorType), strings.TrimSpace(apiErr.ErrorCode), strings.TrimSpace(apiErr.ErrorMessage)) != "" {
 					return mapUIAPIError(resp.StatusCode, &apiErr)
 				}
 			}
@@ -444,7 +436,6 @@ func (cs *cartSession) doUIAPI(ctx context.Context, method, path string, body an
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return mapHTTPStatusError(resp.StatusCode, "rakuten ui-api", truncateBody(respBody), true)
 	}
-
 	if dest != nil && len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if err := json.Unmarshal(trimmed, dest); err != nil {
 			return shop.Errorf(shop.ErrInternal, "parse rakuten ui-api response: %v", err)
@@ -463,31 +454,22 @@ func (cs *cartSession) absorbTabIDFromJSON(raw []byte) {
 }
 
 func (cs *cartSession) absorbTabIDFromMeta(meta *uiAPIMetaEnvelope) {
-	var topLevel string
+	var topLevel, ctrlID, logID string
 	if len(meta.ClientTabID) > 0 {
 		_ = json.Unmarshal(meta.ClientTabID, &topLevel)
 	}
-	var ctrl *cartUIControl
 	if len(meta.UIControl) > 0 {
 		var c cartUIControl
 		if json.Unmarshal(meta.UIControl, &c) == nil {
-			ctrl = &c
+			ctrlID = strings.TrimSpace(c.ClientTabID)
+			if c.ActionLog != nil {
+				logID = strings.TrimSpace(c.ActionLog.TabID)
+			}
 		}
 	}
-	if tid := extractClientTabID(topLevel, ctrl); tid != "" {
+	if tid := cmp.Or(ctrlID, logID, strings.TrimSpace(topLevel)); tid != "" {
 		cs.tabID = tid
 	}
-}
-
-func extractClientTabID(topLevel string, uiControl *cartUIControl) string {
-	var ctrlID, logID string
-	if uiControl != nil {
-		ctrlID = strings.TrimSpace(uiControl.ClientTabID)
-		if uiControl.ActionLog != nil {
-			logID = strings.TrimSpace(uiControl.ActionLog.TabID)
-		}
-	}
-	return cmp.Or(ctrlID, logID, strings.TrimSpace(topLevel))
 }
 
 func sanitizeURLForError(u *url.URL) string {
@@ -537,7 +519,7 @@ func isRakutenAuthRedirect(targetURL *url.URL, authBaseURL string, originURL *ur
 
 func (s *Store) allowedCheckoutBases() []*url.URL {
 	var bases []*url.URL
-	for _, raw := range []string{s.endpoints.cartBaseURL, s.endpoints.checkoutAPIBaseURL} {
+	for _, raw := range [...]string{s.endpoints.cartBaseURL, s.endpoints.checkoutAPIBaseURL} {
 		if u, err := url.Parse(raw); err == nil && u.Host != "" {
 			bases = append(bases, u)
 		}
@@ -587,11 +569,9 @@ func mapUIAPIError(statusCode int, apiErr *uiAPIError) *shop.Error {
 		parts = append(parts, "code "+errCode)
 	}
 	prefix := strings.Join(parts, ", ")
-	detail := errMsg
-	if prefix != "" && detail != "" {
-		detail = prefix + ": " + detail
-	} else {
-		detail = cmp.Or(prefix, detail, "unknown error")
+	detail := cmp.Or(errMsg, prefix, "unknown error")
+	if prefix != "" && errMsg != "" {
+		detail = prefix + ": " + errMsg
 	}
 
 	upper := strings.ToUpper(errType + " " + errCode)
@@ -664,6 +644,15 @@ func cmpNumericKey(a, b string) int {
 	return cmp.Compare(a, b)
 }
 
+func containsAny(s string, substrs ...string) bool {
+	for _, sub := range substrs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // flexInt64 unmarshals JSON integers, whole floats, quoted numeric strings, or null.
 type flexInt64 int64
 
@@ -691,11 +680,11 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 	if err != nil || math.IsNaN(fl) || math.IsInf(fl, 0) {
 		return fmt.Errorf("invalid flexInt64 %q", s)
 	}
-	if rounded := math.Round(fl); rounded < minInt64Float || rounded >= maxInt64Float {
+	rounded := math.Round(fl)
+	if rounded < minInt64Float || rounded >= maxInt64Float {
 		return fmt.Errorf("flexInt64 overflow %q", s)
-	} else {
-		*f = flexInt64(rounded)
 	}
+	*f = flexInt64(rounded)
 	return nil
 }
 

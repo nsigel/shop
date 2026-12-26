@@ -608,16 +608,29 @@ func TestCheckoutWizardMutationsAndMultiShop(t *testing.T) {
 					"shopPayments":    obj{"400231": obj{"payments": obj{"1": obj{"paymentName": "Card"}, "9": obj{"paymentName": "Bank"}, "13": obj{"paymentName": "7-Eleven"}}}, "400232": obj{"payments": obj{"9": obj{"paymentName": "Bank"}}}},
 					"userCreditCards": obj{"creditCardsDisplayOrder": []string{"cc-100"}, "creditCards": obj{"cc-100": obj{"brandId": 1, "last4digit": "4242", "expiry": "08/28"}}},
 				},
+				"shopShippingMethods": obj{
+					"400231": obj{"shippingMethodDetails": []obj{{"methodId": 1, "carrierId": 1, "methodDisplayName": "S1 Standard", "fee": 500}}, "selectedShippingMethod": obj{"methodId": 1, "carrierId": 1}},
+					"400232": obj{"shippingMethodDetails": []obj{{"methodId": 1, "carrierId": 1, "methodDisplayName": "S2 Standard", "fee": 500}, {"methodId": 2, "carrierId": 5, "methodDisplayName": "S2 Mail", "fee": 0}}, "selectedShippingMethod": obj{"methodId": 1, "carrierId": 1}},
+				},
 				"shopCoupons": obj{"400231": []obj{{"couponCode": "SHOP1_OFF", "usable": true}}, "400232": []obj{{"couponCode": "SHOP2_OFF", "usable": true}}},
 			}}
 		})
 
-		res := env.checkout(&shop.CheckoutOpts{PaymentMethodID: "method:9", CouponCode: "SHOP2_OFF"})
+		res := env.checkout(&shop.CheckoutOpts{PaymentMethodID: "method:9", ShippingOption: "400232:2:5", CouponCode: "SHOP2_OFF"})
 		selPay := env.calls("/payment/submit")[0].body["selectedPaymentMethods"].(obj)
+		selShip := env.calls("/shipping-method/submit")[0].body["selectedShippingMethods"].(obj)
 		if selPay["400231"].(obj)["paymentId"] != "9" || selPay["400232"].(obj)["paymentId"] != "9" ||
+			selShip["400232"].(obj)["methodId"] != float64(2) || selShip["400232"].(obj)["carrierId"] != float64(5) ||
 			env.calls("/coupon/select")[0].body["shopId"] != "400232" || res.PaymentMethod == nil || res.PaymentMethod.ID != "method:9" {
-			t.Errorf("multi-shop mismatch: pay=%+v coupon=%+v pm=%+v", selPay, env.calls("/coupon/select")[0].body, res.PaymentMethod)
+			t.Errorf("multi-shop mismatch: pay=%+v ship=%+v coupon=%+v pm=%+v", selPay, selShip, env.calls("/coupon/select")[0].body, res.PaymentMethod)
 		}
+		perShopOpts, ok := res.Attributes["shopShippingOptions"].(map[string][]shop.ShippingOption)
+		if !ok || len(perShopOpts["400232"]) != 2 || perShopOpts["400232"][1].ID != "400232:2:5" || !perShopOpts["400232"][1].IsDefault {
+			t.Errorf("shopShippingOptions = %#v", res.Attributes["shopShippingOptions"])
+		}
+
+		_, err := env.store.Checkout(ctx, &shop.CheckoutOpts{ShippingOption: "999999:2:5"})
+		assertErrCode(t, err, shop.ErrNotFound)
 
 		payHits := len(env.calls("/payment/submit"))
 		for _, unsupported := range []string{"method:13", "card:cc-100"} {
