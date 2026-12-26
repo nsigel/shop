@@ -665,7 +665,7 @@ func (s *powChallengeSession) solve(ctx context.Context, ch omniChallenge) (stri
 	if !isPowCType(ch.CType) {
 		return "", shop.Errorf(
 			shop.ErrAuthFailed,
-			"rakuten login requires interactive %s verification; run 'shop login rakuten' and complete with callback=<url>",
+			"rakuten login requires %s verification, which is not supported over HTTP",
 			omniChallengeTypeName(ch.CType),
 		).WithDetails(map[string]any{
 			"ctype":         ch.CType,

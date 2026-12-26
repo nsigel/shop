@@ -173,7 +173,7 @@ The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-
 └──────────┘                             └─────────────────────────────┘
 ```
 
-**Authentication** supports direct `username=` + `password=` login over HTTP as well as a non-blocking OAuth challenge + `callback=` flow for 2FA/passkey accounts. Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout require `shop login rakuten`.
+**Authentication** uses direct `username=` + `password=` login over HTTP. Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout require `shop login rakuten`.
 
 ### The approach
 
@@ -266,7 +266,7 @@ shop product 2643088989483257 --store facebook
 
 Full shopping support for `rakuten.co.jp` (`--store rakuten` or `rakuten.co.jp`) with whole-JPY pricing.
 
-- **Auth**: `shop login rakuten username=<email> password=<pass>`, or `shop login rakuten` + `callback='<redirect-url>'` for 2FA/passkey accounts (`force=true` to re-authenticate). Catalog reads work without login.
+- **Auth**: `shop login rakuten username=<email> password=<pass>`. Catalog reads work without login.
 - **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` returns `not_supported`.
 - **Reviews**: `--sort recent|helpful|rating` (max `--page-size 30`, max `--page 100`).
 - **Checkout**: uses account defaults automatically; override `--address`, `--payment`, `--shipping`, or `--coupon` with IDs returned by `addresses`, `payments`, and `checkout`. `addresses` and `payments` require an item in the cart. 3DS2 challenges return `store_error` with `details.requires3DS` and `details.redirectUrl`.

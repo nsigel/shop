@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,10 +20,8 @@ import (
 )
 
 const (
-	statePending       = "pending"
 	stateAuthenticated = "authenticated"
 
-	pendingChallengeTTL   = 10 * time.Minute
 	tokenRefreshSkew      = 60 * time.Second
 	defaultAccessTokenTTL = 300 * time.Second
 	defaultCookieTTL      = 24 * time.Hour
@@ -58,9 +55,6 @@ type authState struct {
 	State             string         `json:"state"`
 	SessionID         string         `json:"sessionId,omitempty"`
 	KeySeed           string         `json:"keySeed,omitempty"`
-	CodeVerifier      string         `json:"codeVerifier,omitempty"`
-	OAuthState        string         `json:"oauthState,omitempty"`
-	PendingExpiresAt  string         `json:"pendingExpiresAt,omitempty"`
 	RefreshToken      string         `json:"refreshToken,omitempty"`
 	DPoPNonce         string         `json:"dpopNonce,omitempty"`
 	AccessToken       string         `json:"accessToken,omitempty"`
@@ -79,7 +73,6 @@ type authState struct {
 	AuthenticatedAt   string         `json:"authenticatedAt,omitempty"`
 }
 
-func (a *authState) isPending() bool       { return a.State == statePending }
 func (a *authState) isAuthenticated() bool { return a.State == stateAuthenticated }
 
 func (a *authState) hasSSOCookies(now time.Time) bool {
@@ -92,10 +85,6 @@ func (a *authState) hasSSOCookies(now time.Time) bool {
 		}
 	}
 	return false
-}
-
-func (a *authState) isPendingExpired(now time.Time) bool {
-	return isExpiredOrNear(a.PendingExpiresAt, now, 0)
 }
 
 func (a *authState) hasFreshCookies(now time.Time) bool {
@@ -128,12 +117,11 @@ func (s *Store) acquireTokenSem(ctx context.Context) error {
 func (s *Store) releaseTokenSem() { <-s.tokenSem }
 
 func (s *Store) reloginHint() string {
-	return fmt.Sprintf("run 'shop login --store %s force=true'", s.handle)
+	return fmt.Sprintf("run 'shop login %s username=<email> password=<password>'", providerName)
 }
 
-// Login implements shop.Store.Login using Rakuten's request-based RIAM OAuth
-// 2.0 PKCE + DPoP flow: direct username/password login (capturing SSO cookies
-// for silent checkout), or non-blocking OAuth challenge + callback='<redirect-url>'.
+// Login implements shop.Store.Login using Rakuten's request-based password
+// login flow (persisting SSO cookies for checkout).
 func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.LoginResult, error) {
 	parsed, err := parseLoginCreds(creds)
 	if err != nil {
@@ -148,48 +136,18 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 		return s.loginWithOmni(ctx, parsed.username, parsed.password)
 	}
 
-	if parsed.hasOAuthCreds() {
-		if err := s.acquireTokenSem(ctx); err != nil {
-			return nil, err
-		}
-		defer s.releaseTokenSem()
-
-		state, err := s.loadAuth()
-		if err != nil {
-			return nil, err
-		}
-
-		return s.completeLogin(ctx, state, parsed.callback, parsed.code, parsed.state, nil)
-	}
-
-	return s.prepareLoginLocked(parsed.force)
-}
-
-func (s *Store) prepareLoginLocked(forceReauth bool) (*shop.LoginResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	state, err := s.loadAuthLocked()
+	state, err := s.loadAuth()
 	if err != nil {
 		return nil, err
 	}
-	if !forceReauth && state != nil && state.isAuthenticated() {
+	if state != nil && state.isAuthenticated() {
 		return &shop.LoginResult{
 			Authenticated: true,
 			Account:       accountInfoFromState(state),
 		}, nil
 	}
 
-	now := s.now()
-	if !forceReauth && state != nil && state.isPending() && !state.isPendingExpired(now) {
-		return &shop.LoginResult{
-			Authenticated: false,
-			Challenge:     s.buildChallenge(state.CodeVerifier, state.OAuthState, state.PendingExpiresAt),
-		}, nil
-	}
-
-	_, res, err := s.startChallengeLocked(now)
-	return res, err
+	return nil, shop.Errorf(shop.ErrInvalidInput, "username and password are required; %s", s.reloginHint())
 }
 
 // Logout implements shop.Store.Logout. It clears local credentials immediately
@@ -369,17 +327,9 @@ func (s *Store) ensureCookies(ctx context.Context, forceRefresh bool) (*authStat
 }
 
 type loginCreds struct {
-	callback         string
 	checkoutCallback string
-	code             string
-	state            string
-	force            bool
 	username         string
 	password         string
-}
-
-func (c loginCreds) hasOAuthCreds() bool {
-	return c.callback != "" || c.code != "" || c.state != ""
 }
 
 func (c loginCreds) hasPasswordCreds() bool {
@@ -393,38 +343,23 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 	)
 	for k, v := range creds {
 		switch k {
-		case "callback":
-			parsed.callback = strings.TrimSpace(v)
 		case "checkout_callback":
 			hasCheckoutKey = true
 			parsed.checkoutCallback = strings.TrimSpace(v)
-		case "code":
-			parsed.code = strings.TrimSpace(v)
-		case "state":
-			parsed.state = strings.TrimSpace(v)
 		case "username":
 			parsed.username = strings.TrimSpace(v)
 		case "password":
 			parsed.password = v
-		case "force":
-			f, err := strconv.ParseBool(strings.TrimSpace(v))
-			if err != nil {
-				return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "invalid force value %q; expected true or false", v)
-			}
-			parsed.force = f
 		default:
-			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, username, password, or force", k)
+			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected username, password, or checkout_callback", k)
 		}
 	}
 
 	if hasCheckoutKey && parsed.checkoutCallback == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL is required")
 	}
-	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.hasPasswordCreds() || parsed.force) {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with other login parameters")
-	}
-	if (parsed.username != "" || parsed.password != "") && (parsed.hasOAuthCreds() || parsed.force) {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine username/password with callback, code, state, or force")
+	if parsed.checkoutCallback != "" && parsed.hasPasswordCreds() {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with username/password")
 	}
 	if parsed.username != "" && parsed.password == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "password is required with username")
@@ -432,54 +367,8 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 	if parsed.password != "" && parsed.username == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "username is required with password")
 	}
-	if parsed.callback != "" && parsed.code != "" {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "specify either callback or code, not both")
-	}
-	if parsed.callback != "" && parsed.state != "" {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "do not combine callback with separate state parameter")
-	}
-	if parsed.state != "" && parsed.callback == "" && parsed.code == "" {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "state requires code or callback")
-	}
-	if parsed.force && parsed.hasOAuthCreds() {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "force cannot be combined with callback, code, or state")
-	}
 
 	return parsed, nil
-}
-
-func (s *Store) startChallengeLocked(now time.Time) (*authState, *shop.LoginResult, error) {
-	seed, _ := generateKeyPair()
-	verifier, _ := generatePKCE()
-	oauthState := generateState()
-
-	expiresAt := now.Add(pendingChallengeTTL).UTC().Format(time.RFC3339)
-	state := &authState{
-		State:            statePending,
-		KeySeed:          base64.RawURLEncoding.EncodeToString(seed),
-		CodeVerifier:     verifier,
-		OAuthState:       oauthState,
-		PendingExpiresAt: expiresAt,
-	}
-
-	if err := s.saveAuthLocked(state); err != nil {
-		return nil, nil, err
-	}
-
-	return state, &shop.LoginResult{
-		Authenticated: false,
-		Challenge:     s.buildChallenge(verifier, oauthState, expiresAt),
-	}, nil
-}
-
-func (s *Store) buildChallenge(verifier, oauthState, expiresAt string) *shop.Challenge {
-	authURL := s.buildAuthorizeURL(pkceChallenge(verifier), oauthState)
-
-	return &shop.Challenge{
-		URL:       authURL,
-		ExpiresAt: expiresAt,
-		Message:   fmt.Sprintf("Open the URL above to sign in, then run: shop login %s callback='<redirect-url>'", providerName),
-	}
 }
 
 func (s *Store) buildAuthorizeURL(codeChallenge, oauthState string) string {
@@ -498,30 +387,19 @@ func (s *Store) buildAuthorizeURL(codeChallenge, oauthState string) string {
 	return joinURL(s.endpoints.authBaseURL, "/sso/authorize") + "?" + params.Encode()
 }
 
-func (s *Store) completeLogin(ctx context.Context, state *authState, callback, code, stateParam string, ssoCookies []storedCookie) (*shop.LoginResult, error) {
-	if state == nil || !state.isPending() {
-		return nil, shop.Errorf(shop.ErrAuthFailed, "no pending login challenge; run 'shop login --store %s' first", s.handle)
-	}
-
-	now := s.now()
-	if state.isPendingExpired(now) {
-		return nil, shop.Errorf(shop.ErrAuthTimeout, "login challenge expired; run 'shop login --store %s' again", s.handle)
-	}
-
-	authCode, returnedState, err := extractAuthCodeAndState(callback, code, stateParam)
+func (s *Store) completeLogin(ctx context.Context, seed []byte, verifier, oauthState, callback string, ssoCookies []storedCookie) (*shop.LoginResult, error) {
+	authCode, returnedState, err := extractAuthCodeAndState(callback)
 	if err != nil {
 		return nil, err
 	}
-
-	if callback != "" {
-		if returnedState == "" || subtle.ConstantTimeCompare([]byte(returnedState), []byte(state.OAuthState)) != 1 {
-			return nil, shop.Errorf(shop.ErrAuthFailed, "oauth state mismatch")
-		}
-	} else if returnedState != "" && subtle.ConstantTimeCompare([]byte(returnedState), []byte(state.OAuthState)) != 1 {
+	if returnedState == "" || subtle.ConstantTimeCompare([]byte(returnedState), []byte(oauthState)) != 1 {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "oauth state mismatch")
 	}
 
-	priv, err := state.privateKey()
+	next := authState{
+		KeySeed: base64.RawURLEncoding.EncodeToString(seed),
+	}
+	priv, err := next.privateKey()
 	if err != nil {
 		return nil, err
 	}
@@ -532,31 +410,21 @@ func (s *Store) completeLogin(ctx context.Context, state *authState, callback, c
 		"client_id":     {clientID},
 		"redirect_uri":  {redirectURI},
 		"code":          {authCode},
-		"code_verifier": {state.CodeVerifier},
+		"code_verifier": {verifier},
 		"r10_cepk":      {publicKeyExchangeFormat(pub)},
 	}
 
-	next := *state
 	tok, err := s.postTokenWithDPoP(ctx, priv, &next, form, shop.ErrAuthFailed)
 	if err != nil {
-		if next.DPoPNonce != state.DPoPNonce {
-			state.DPoPNonce = next.DPoPNonce
-			if cur, loadErr := s.loadAuth(); loadErr == nil && cur != nil && cur.isPending() && cur.OAuthState == state.OAuthState {
-				_ = s.saveAuth(state)
-			}
-		}
 		return nil, err
 	}
 	if tok.AccessToken == "" {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "rakuten token exchange returned empty access_token")
 	}
 
-	now = s.now()
+	now := s.now()
 	next.State = stateAuthenticated
 	next.SessionID = newUUIDv4()
-	next.CodeVerifier = ""
-	next.OAuthState = ""
-	next.PendingExpiresAt = ""
 	next.AccessToken = tok.AccessToken
 	next.AccessTokenExpiry = computeExpiry(now, tok.ExpiresIn, defaultAccessTokenTTL)
 	if tok.RefreshToken != "" {
@@ -601,35 +469,27 @@ func (s *Store) completeLogin(ctx context.Context, state *authState, callback, c
 	}, nil
 }
 
-func extractAuthCodeAndState(callback, code, stateParam string) (authCode, returnedState string, err error) {
-	if callback != "" {
-		u, parseErr := url.Parse(callback)
-		if parseErr != nil {
-			// Omit parseErr so raw OAuth code/state parameters cannot leak into logs.
-			return "", "", shop.Errorf(shop.ErrInvalidInput, "invalid callback URL")
-		}
-
-		q := u.Query()
-		if oauthErr := q.Get("error"); oauthErr != "" {
-			if desc := q.Get("error_description"); desc != "" {
-				return "", "", shop.Errorf(shop.ErrAuthFailed, "rakuten authorization failed: %s (%s)", oauthErr, desc)
-			}
-			return "", "", shop.Errorf(shop.ErrAuthFailed, "rakuten authorization failed: %s", oauthErr)
-		}
-
-		authCode = strings.TrimSpace(q.Get("code"))
-		if authCode == "" {
-			return "", "", shop.Errorf(shop.ErrInvalidInput, "callback URL missing code parameter")
-		}
-
-		return authCode, strings.TrimSpace(q.Get("state")), nil
+func extractAuthCodeAndState(callback string) (authCode, returnedState string, err error) {
+	u, parseErr := url.Parse(callback)
+	if parseErr != nil {
+		// Omit parseErr so raw OAuth code/state parameters cannot leak into logs.
+		return "", "", shop.Errorf(shop.ErrInvalidInput, "invalid callback URL")
 	}
 
-	if code == "" {
-		return "", "", shop.Errorf(shop.ErrInvalidInput, "missing authorization code")
+	q := u.Query()
+	if oauthErr := q.Get("error"); oauthErr != "" {
+		if desc := q.Get("error_description"); desc != "" {
+			return "", "", shop.Errorf(shop.ErrAuthFailed, "rakuten authorization failed: %s (%s)", oauthErr, desc)
+		}
+		return "", "", shop.Errorf(shop.ErrAuthFailed, "rakuten authorization failed: %s", oauthErr)
 	}
 
-	return code, stateParam, nil
+	authCode = strings.TrimSpace(q.Get("code"))
+	if authCode == "" {
+		return "", "", shop.Errorf(shop.ErrInvalidInput, "callback URL missing code parameter")
+	}
+
+	return authCode, strings.TrimSpace(q.Get("state")), nil
 }
 
 type tokenResponse struct {

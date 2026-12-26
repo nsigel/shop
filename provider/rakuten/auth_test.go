@@ -197,19 +197,16 @@ func (e *mockAuthEnv) handleToken(w http.ResponseWriter, r *http.Request) {
 
 func (e *mockAuthEnv) login(ctx context.Context) {
 	e.t.Helper()
-	ch, err := e.store.Login(ctx, nil)
-	if err != nil || ch.Challenge == nil {
-		e.t.Fatalf("Login(nil) = (%+v, %v)", ch, err)
-	}
-	u, _ := url.Parse(ch.Challenge.URL)
+	seed, _ := generateKeyPair()
+	verifier, challenge := generatePKCE()
+	oauthState := generateState()
 	e.mu.Lock()
-	e.expectedChallenge = u.Query().Get("code_challenge")
+	e.expectedChallenge = challenge
 	code := e.expectedCode
 	e.mu.Unlock()
-	if _, err := e.store.Login(ctx, map[string]string{
-		"callback": redirectURI + "?state=" + url.QueryEscape(u.Query().Get("state")) + "&code=" + url.QueryEscape(code),
-	}); err != nil {
-		e.t.Fatalf("Login(callback) error: %v", err)
+	cb := redirectURI + "?state=" + url.QueryEscape(oauthState) + "&code=" + url.QueryEscape(code)
+	if _, err := e.store.completeLogin(ctx, seed, verifier, oauthState, cb, nil); err != nil {
+		e.t.Fatalf("completeLogin error: %v", err)
 	}
 }
 
@@ -255,52 +252,46 @@ func makeFakeIDToken(claims map[string]any) string {
 func TestLoginLifecycle(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("PKCE challenge, nonce retry, RT rotation, 0600 persistence, and idempotency", func(t *testing.T) {
+	t.Run("unauthenticated Login(nil) and removed keys return ErrInvalidInput", func(t *testing.T) {
 		env := newMockAuthEnv(t)
-		env.requireNonceOnce = true
 
-		res1, err := env.store.Login(ctx, nil)
-		if err != nil || res1.Authenticated || res1.Challenge == nil {
-			t.Fatalf("Login(nil) = (%+v, %v)", res1, err)
-		}
-		u, err := url.Parse(res1.Challenge.URL)
-		if err != nil {
-			t.Fatalf("parse challenge URL: %v", err)
-		}
-		q := u.Query()
-		if q.Get("client_id") != clientID || q.Get("r10_client_profile") != riamProfile ||
-			q.Get("resource") != riamResource || q.Get("scope") != riamScope ||
-			q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != redirectURI ||
-			q.Get("response_type") != "code" || q.Get("state") == "" || q.Get("code_challenge") == "" {
-			t.Fatalf("unexpected authorize query: %v", q)
-		}
-		env.expectedChallenge = q.Get("code_challenge")
+		_, err := env.store.Login(ctx, nil)
+		assertShopErrorCode(t, err, shop.ErrInvalidInput)
 
-		if res2, err := env.store.Login(ctx, nil); err != nil || res2.Challenge == nil ||
-			res2.Challenge.URL != res1.Challenge.URL || res2.Challenge.ExpiresAt != res1.Challenge.ExpiresAt {
-			t.Fatalf("pending challenge changed: got %+v, want %+v", res2, res1)
-		}
-
-		// Cookie import and removed browser keys are rejected cleanly.
 		for _, bad := range []map[string]string{
 			{"password": "nope"},
+			{"username": "u@example.com"},
+			{"callback": redirectURI + "?code=abc&state=xyz"},
+			{"code": "abc"},
+			{"state": "xyz"},
+			{"force": "true"},
 			{"cookies": "Rz=abc"},
 			{"cookies_file": "/tmp/cookies.json"},
 			{"rz": "abc"},
 			{"browser": "true"},
-			{"browser": "maybe"},
 		} {
 			_, err = env.store.Login(ctx, bad)
 			assertShopErrorCode(t, err, shop.ErrInvalidInput)
 		}
-		_, err = env.store.Login(ctx, map[string]string{"callback": redirectURI + "?state=wrong&code=auth-code-123"})
+	})
+
+	t.Run("DPoP nonce retry, RT rotation, 0600 persistence, state validation, and idempotent Login(nil)", func(t *testing.T) {
+		env := newMockAuthEnv(t)
+		env.requireNonceOnce = true
+
+		seed, _ := generateKeyPair()
+		verifier, challenge := generatePKCE()
+		oauthState := generateState()
+		env.expectedChallenge = challenge
+
+		_, err := env.store.completeLogin(ctx, seed, verifier, oauthState, redirectURI+"?state=wrong&code=auth-code-123", nil)
 		assertShopErrorCode(t, err, shop.ErrAuthFailed)
 
-		cb := redirectURI + "?state=" + url.QueryEscape(q.Get("state")) + "&code=auth-code-123"
-		res3, err := env.store.Login(ctx, map[string]string{"callback": cb})
-		if err != nil || !res3.Authenticated || res3.Account == nil ||
-			res3.Account.AccountID != "user-sub-42" || res3.Account.Email != "taro@example.jp" || res3.Account.AccountName != "Taro Rakuten" {
-			t.Fatalf("Login(callback) = (%+v, %v)", res3, err)
+		cb := redirectURI + "?state=" + url.QueryEscape(oauthState) + "&code=auth-code-123"
+		res, err := env.store.completeLogin(ctx, seed, verifier, oauthState, cb, nil)
+		if err != nil || !res.Authenticated || res.Account == nil ||
+			res.Account.AccountID != "user-sub-42" || res.Account.Email != "taro@example.jp" || res.Account.AccountName != "Taro Rakuten" {
+			t.Fatalf("completeLogin = (%+v, %v)", res, err)
 		}
 		if env.tokenCalls != 5 || strings.Join(env.cookieMintOrder, ",") != strings.Join([]string{cookieTokenTypeRz, cookieTokenTypeRa, cookieTokenTypeRb}, ",") {
 			t.Fatalf("tokenCalls=%d cookies=%v", env.tokenCalls, env.cookieMintOrder)
@@ -314,28 +305,23 @@ func TestLoginLifecycle(t *testing.T) {
 			p.RzCookie != "cookie-"+cookieTokenTypeRz || p.RaCookie != "cookie-"+cookieTokenTypeRa || p.RbCookie != "cookie-"+cookieTokenTypeRb {
 			t.Fatalf("persisted auth = %+v", p)
 		}
-		if res4, err := env.store.Login(ctx, nil); err != nil || !res4.Authenticated || res4.Account.AccountID != "user-sub-42" || env.tokenCalls != 5 {
-			t.Fatalf("idempotent Login(nil) = (%+v, %v) tokenCalls=%d", res4, err, env.tokenCalls)
-		}
-
-		// force=true starts a fresh challenge even when authenticated.
-		resForce, err := env.store.Login(ctx, map[string]string{"force": "true"})
-		if err != nil || resForce.Authenticated || resForce.Challenge == nil {
-			t.Fatalf("Login(force=true) = (%+v, %v)", resForce, err)
+		if res2, err := env.store.Login(ctx, nil); err != nil || !res2.Authenticated || res2.Account.AccountID != "user-sub-42" || env.tokenCalls != 5 {
+			t.Fatalf("idempotent Login(nil) = (%+v, %v) tokenCalls=%d", res2, err, env.tokenCalls)
 		}
 	})
 
-	t.Run("raw code and cookie-mint failure still persists rotated refresh token", func(t *testing.T) {
+	t.Run("cookie-mint failure still persists rotated refresh token", func(t *testing.T) {
 		env := newMockAuthEnv(t)
 		env.expectedCode, env.failCookieMint = "raw-code-999", true
 
-		ch, err := env.store.Login(ctx, nil)
-		if err != nil || ch.Challenge == nil {
-			t.Fatalf("Login(nil) = (%+v, %v)", ch, err)
-		}
-		u, _ := url.Parse(ch.Challenge.URL)
-		if res, err := env.store.Login(ctx, map[string]string{"code": "raw-code-999", "state": u.Query().Get("state")}); err != nil || !res.Authenticated {
-			t.Fatalf("Login(raw code) = (%+v, %v)", res, err)
+		seed, _ := generateKeyPair()
+		verifier, challenge := generatePKCE()
+		oauthState := generateState()
+		env.expectedChallenge = challenge
+
+		cb := redirectURI + "?state=" + url.QueryEscape(oauthState) + "&code=raw-code-999"
+		if res, err := env.store.completeLogin(ctx, seed, verifier, oauthState, cb, nil); err != nil || !res.Authenticated {
+			t.Fatalf("completeLogin = (%+v, %v)", res, err)
 		}
 		if p := env.readPersistedAuth(); p.RefreshToken != "rt-1" || p.DPoPNonce != "nonce-2" {
 			t.Fatalf("persisted auth lost token/nonce: %+v", p)

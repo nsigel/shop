@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/saucesteals/shop"
 )
@@ -195,33 +193,26 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 
 	now := s.now()
 	seed, _ := generateKeyPair()
-	verifier, _ := generatePKCE()
-	pendingState := &authState{
-		State:            statePending,
-		KeySeed:          base64.RawURLEncoding.EncodeToString(seed),
-		CodeVerifier:     verifier,
-		OAuthState:       generateState(),
-		PendingExpiresAt: now.Add(pendingChallengeTTL).UTC().Format(time.RFC3339),
-	}
+	verifier, codeChallenge := generatePKCE()
+	oauthState := generateState()
 
 	omni, err := s.newOmniSession()
 	if err != nil {
 		return nil, err
 	}
 
-	codeChallenge := pkceChallenge(pendingState.CodeVerifier)
-	authURL := s.buildAuthorizeURL(codeChallenge, pendingState.OAuthState)
+	authURL := s.buildAuthorizeURL(codeChallenge, oauthState)
 
 	// Step 1: Open /sso/authorize (sets ODID cookie and X-Correlation-ID).
 	if directCB, err := omni.bootstrapAuthorize(ctx, authURL); err != nil {
 		return nil, err
 	} else if directCB != "" {
-		return s.completeLogin(ctx, pendingState, directCB, "", "", omni.cookies.exportCookies())
+		return s.completeLogin(ctx, seed, verifier, oauthState, directCB, omni.cookies.exportCookies())
 	}
 
 	solver := newPowChallengeSession(now.UnixMilli())
 
-	authReq := buildOmniAuthorizeRequest(codeChallenge, pendingState.OAuthState)
+	authReq := buildOmniAuthorizeRequest(codeChallenge, oauthState)
 
 	// Step 2: Initialize login session server-side.
 	if _, err := omni.postJSON(ctx, "/v2/login", omniLoginInitRequest{AuthorizeRequest: authReq}); err != nil {
@@ -253,7 +244,7 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 	if cb, done, err := omni.resolveStepRedirect(ctx, &startResp); err != nil {
 		return nil, err
 	} else if done {
-		return s.completeLogin(ctx, pendingState, cb, "", "", omni.cookies.exportCookies())
+		return s.completeLogin(ctx, seed, verifier, oauthState, cb, omni.cookies.exportCookies())
 	}
 	if startResp.Action != "" {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "rakuten login requires interactive action %q; %s", startResp.Action, s.reloginHint())
@@ -316,7 +307,7 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 	if cb, done, err := omni.resolveStepRedirect(ctx, &completeResp); err != nil {
 		return nil, err
 	} else if done {
-		return s.completeLogin(ctx, pendingState, cb, "", "", omni.cookies.exportCookies())
+		return s.completeLogin(ctx, seed, verifier, oauthState, cb, omni.cookies.exportCookies())
 	}
 	if completeResp.Action != "" {
 		return nil, shop.Errorf(shop.ErrAuthFailed, "rakuten login requires interactive action %q; %s", completeResp.Action, s.reloginHint())

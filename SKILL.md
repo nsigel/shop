@@ -24,12 +24,7 @@ shop login amazon   # run again after user authorizes
 
 **Rakuten Ichiba** (`-s rakuten`; catalog reads need no login):
 ```bash
-# Password login
 shop login rakuten username='<email>' password='<password>'
-
-# OAuth callback (for 2FA/passkey accounts; pass force=true to re-auth)
-shop login rakuten
-shop login rakuten callback='<redirect-url>'
 
 # If checkout returns auth_expired with details.checkoutAuthUrl
 shop login rakuten checkout_callback='<redirect-url>'
