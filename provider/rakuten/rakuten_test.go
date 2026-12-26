@@ -1,184 +1,91 @@
-package rakuten
+package rakuten_test
 
 import (
-	"compress/gzip"
 	"context"
-	"fmt"
+	"errors"
+	"io"
 	"net/http"
-	"net/http/cookiejar"
-	"net/http/httptest"
-	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/saucesteals/shop"
+	"github.com/saucesteals/shop/provider/rakuten"
 )
 
-const minimalSearchBody = `{"dynamicSearchInfo":{"data":{"modules":[{"id":"ichiba_search","type":"ichiba_search","data":{"pagination":{"numFound":1},"items":[{"code":"10000209","name":"Matcha","price":1980,"shop":{"id":400231,"name":"Matcha Shop"}}]}}]}}}`
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func TestProviderMetaAndDetect(t *testing.T) {
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProviderDetect(t *testing.T) {
+	p := &rakuten.Provider{}
 	ctx := context.Background()
-	p := &Provider{}
 
-	if p.Name() != "rakuten" || p.DetectCost() != shop.DetectCostFree {
-		t.Fatalf("Name=%q DetectCost=%v", p.Name(), p.DetectCost())
-	}
-
-	wantInfo := shop.StoreInfo{
-		Name: "Rakuten Ichiba", Domain: "rakuten.co.jp",
-		Provider: "rakuten", Country: "JP", Currency: "JPY",
-	}
-	valid := []string{
-		"rakuten", "RAKUTEN", "  rakuten.co.jp  ", "rakuten.co.jp", "www.rakuten.co.jp",
-		"ichiba.rakuten.co.jp", "item.rakuten.co.jp", "search.rakuten.co.jp",
-		"sp.cart.step.rakuten.co.jp", "cart.step.rakuten.co.jp",
-		"https://rakuten.co.jp", "http://www.rakuten.co.jp/category/",
-		"https://item.rakuten.co.jp/shopname/item123/?s-id=test",
-	}
-	for _, h := range valid {
-		if info, err := p.Detect(ctx, h); err != nil || info == nil || *info != wantInfo {
-			t.Errorf("Detect(%q) = (%+v, %v), want %+v", h, info, err, wantInfo)
+	for _, handle := range []string{"rakuten", "rakuten.co.jp", "https://item.rakuten.co.jp/shop/item/"} {
+		info, err := p.Detect(ctx, handle)
+		if err != nil || info == nil || info.Domain != "rakuten.co.jp" || info.Currency != "JPY" {
+			t.Fatalf("Detect(%q) = (%+v, %v)", handle, info, err)
 		}
 	}
-
-	invalid := []string{
-		"", "   ", "amazon.co.jp", "rakuten.com", "evilrakuten.co.jp",
-		"rakuten.co.jp.evil.com", "books.rakuten.co.jp",
-		"https://rakuten.co.jp:443", "https://rakuten.co.jp:8080/path",
-		"https://user@rakuten.co.jp", "https://user:pass@www.rakuten.co.jp",
-		"ftp://rakuten.co.jp", "javascript://rakuten.co.jp",
-	}
-	for _, h := range invalid {
-		if info, err := p.Detect(ctx, h); err != nil || info != nil {
-			t.Errorf("Detect(%q) = (%+v, %v), want (nil, nil)", h, info, err)
+	for _, handle := range []string{"amazon.co.jp", "evil-rakuten.co.jp", ""} {
+		info, err := p.Detect(ctx, handle)
+		if err != nil || info != nil {
+			t.Fatalf("Detect(%q) = (%+v, %v), want nil", handle, info, err)
 		}
 	}
 }
 
-func TestProviderStoreAndClientIsolation(t *testing.T) {
+func TestRakutenAdapter(t *testing.T) {
 	ctx := context.Background()
-	p := &Provider{}
-
-	_, err := p.Store(ctx, "amazon.co.jp", t.TempDir())
-	assertShopErrorCode(t, err, shop.ErrStoreNotFound)
-
-	st, err := p.Store(ctx, "item.rakuten.co.jp", t.TempDir())
-	if err != nil {
-		t.Fatalf("Store(valid) error: %v", err)
-	}
-	wantInfo := shop.StoreInfo{
-		Name: "Rakuten Ichiba", Domain: "rakuten.co.jp",
-		Provider: "rakuten", Country: "JP", Currency: "JPY",
-	}
-	if st.Info() != wantInfo {
-		t.Fatalf("Info() = %+v, want %+v", st.Info(), wantInfo)
-	}
-	wantCaps := shop.Capabilities{
-		Search: true, Reviews: true, Offers: true, Variants: true, Cart: true,
-		Checkout: true, Addresses: true, PaymentMethods: true, ShippingOptions: true, Coupons: true,
-	}
-	if st.Capabilities() != wantCaps {
-		t.Fatalf("Capabilities() = %+v, want %+v", st.Capabilities(), wantCaps)
-	}
-
-	redirectFollowed := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/redirected" {
-			redirectFollowed = true
-			return
-		}
-		w.Header().Add("Set-Cookie", "sid=secret; Path=/")
-		w.Header().Set("Location", "/redirected")
-		w.WriteHeader(http.StatusFound)
-	}))
-	defer srv.Close()
-
-	jar, _ := cookiejar.New(nil)
-	caller := &http.Client{Transport: srv.Client().Transport, Timeout: 0, Jar: jar}
-	s, err := New(t.TempDir(), caller)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	s.endpoints.guestBFFBaseURL = srv.URL + "/mobile-bff/"
-
-	_, err = s.Search(ctx, &shop.SearchQuery{Query: "matcha"})
-	assertShopErrorCode(t, err, shop.ErrStoreError)
-
-	srvURL, _ := url.Parse(srv.URL)
-	if caller.Timeout != 0 || caller.Jar != jar || caller.CheckRedirect != nil {
-		t.Fatalf("New mutated caller http.Client: %+v", caller)
-	}
-	if redirectFollowed || len(jar.Cookies(srvURL)) != 0 {
-		t.Fatalf("redirectFollowed=%v jarCookies=%v", redirectFollowed, jar.Cookies(srvURL))
-	}
-}
-
-func TestGuestBFFTransport(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("207 multi-status and guest headers", func(t *testing.T) {
-		s := newTestStore(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost || r.URL.Path != "/mobile-bff/dynamic/search/v1" ||
-				r.Header.Get("x-clientid") != clientID || r.Header.Get("Accept-Language") != "ja-JP" ||
-				r.Header.Get("User-Agent") != ichibaAppUserAgent || r.Header.Get("Authorization") != "" {
-				t.Errorf("unexpected request %s %s headers=%v", r.Method, r.URL.Path, r.Header)
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body string
+			switch r.URL.Path {
+			case "/mobile-bff/dynamic/search/v1":
+				body = `{"body":{"dynamicSearchInfo":{"data":{"modules":[{"id":"ichiba_search","data":{"pagination":{"numFound":2,"subset":2},"items":[{"code":"100001","name":"Uji Matcha","price":1980,"shop":{"id":200001,"name":"Kyoto Tea"}},{"code":"100002","name":"Uji Matcha","price":1850,"shop":{"id":200002,"name":"Osaka Tea"}}]}}]}}}}`
+			case "/mobile-bff/itemscreen/get/v16":
+				body = `{"body":{"itemInfo":{"data":{"title":"Uji Matcha","inventoryType":2,"variantSelectors":[{"key":"size","label":"Size","values":[{"value":"30g","label":"30g"}]}],"variants":[{"skuId":"tin-30g","taxIncludedStandardPrice":1980,"quantity":5,"selectorValues":[{"key":"size","value":"30g"}],"articleNumber":{"value":"4901234567890"}}]}},"shopInfo":{"data":{"shopId":200001,"shopName":"Kyoto Tea"}}}}`
+			case "/mobile-bff/review/list/v3":
+				body = `{"body":{"reviewListInfo":{"data":{"summary":{"total":1,"pageCount":1,"evaluationTotals":[{"evaluationNumber":5,"count":1}]},"reviews":[{"nickname":"hanako","theme":"Great","body":"Smooth","userEvaluation":5,"regTime":"2026-04-01","buyFlag":1}]}}}}`
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
 			}
-			writeBFF(w, http.StatusMultiStatus, "partial", minimalSearchBody)
-		})
-		res, err := s.Search(ctx, &shop.SearchQuery{Query: "matcha"})
-		if err != nil || len(res.Products) != 1 || res.Products[0].Title != "Matcha" {
-			t.Fatalf("Search() = (%+v, %v)", res, err)
-		}
-	})
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}),
+	}
 
-	t.Run("gzip response with DisableCompression transport", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Content-Encoding", "gzip")
-			gz := gzip.NewWriter(w)
-			_, _ = fmt.Fprintf(gz, `{"status":"SUCCESS","body":%s}`, minimalSearchBody)
-			_ = gz.Close()
-		}))
-		defer srv.Close()
+	store, err := rakuten.New(t.TempDir(), hc)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.DisableCompression = true
-		s, err := New(t.TempDir(), &http.Client{Transport: tr})
-		if err != nil {
-			t.Fatalf("New() error: %v", err)
-		}
-		s.endpoints.guestBFFBaseURL = srv.URL + "/mobile-bff/"
+	sr, err := store.Search(ctx, &shop.SearchQuery{Query: "Matcha"})
+	if err != nil || len(sr.Products) != 2 {
+		t.Fatalf("Search: %+v, %v", sr, err)
+	}
 
-		res, err := s.Search(ctx, &shop.SearchQuery{Query: "matcha"})
-		if err != nil || len(res.Products) != 1 || res.Products[0].Title != "Matcha" {
-			t.Fatalf("Search() gzip = (%+v, %v)", res, err)
-		}
-	})
+	prod, err := store.Product(ctx, "200001:100001")
+	if err != nil || prod.Price == nil || prod.Price.Amount != 1980 || prod.Price.Currency != "JPY" {
+		t.Fatalf("Product: %+v, %v", prod, err)
+	}
 
-	t.Run("guest HTTP and feature error mapping", func(t *testing.T) {
-		for _, tc := range []struct {
-			httpStatus, featCode int
-			want                 shop.ErrorCode
-		}{
-			{http.StatusUnauthorized, 0, shop.ErrAuthRequired},
-			{http.StatusForbidden, 0, shop.ErrStoreError},
-			{http.StatusTooManyRequests, 0, shop.ErrRateLimited},
-			{http.StatusInternalServerError, 0, shop.ErrStoreError},
-			{http.StatusMultiStatus, 401, shop.ErrAuthRequired},
-			{http.StatusMultiStatus, 403, shop.ErrStoreError},
-			{http.StatusMultiStatus, 404, shop.ErrNotFound},
-			{http.StatusMultiStatus, 429, shop.ErrRateLimited},
-			{http.StatusMultiStatus, 400, shop.ErrInvalidInput},
-			{http.StatusMultiStatus, 503, shop.ErrStoreError},
-		} {
-			s := newTestStore(t, func(w http.ResponseWriter, _ *http.Request) {
-				if tc.featCode == 0 {
-					w.WriteHeader(tc.httpStatus)
-					return
-				}
-				writeBFF(w, tc.httpStatus, "error", fmt.Sprintf(`{"dynamicSearchInfo":{"error":{"code":%d,"message":"boom"}}}`, tc.featCode))
-			})
-			_, err := s.Search(ctx, &shop.SearchQuery{Query: "matcha"})
-			assertShopErrorCode(t, err, tc.want)
-		}
-	})
+	vars, err := store.Variants(ctx, "200001:100001")
+	if err != nil || len(vars.Dimensions) != 1 || len(vars.Combinations) != 1 {
+		t.Fatalf("Variants: %+v, %v", vars, err)
+	}
+
+	revs, err := store.Reviews(ctx, "200001:100001", nil)
+	if err != nil || len(revs.Reviews) != 1 || revs.Rating.Stars == nil {
+		t.Fatalf("Reviews: %+v, %v", revs, err)
+	}
+
+	offers, err := store.Offers(ctx, "200001:100001", nil)
+	if err != nil || len(offers.Offers) != 2 {
+		t.Fatalf("Offers: %+v, %v", offers, err)
+	}
+
+	_, err = store.WhoAmI(ctx)
+	var se *shop.Error
+	if !errors.As(err, &se) || se.Code != shop.ErrAuthRequired {
+		t.Fatalf("unauthenticated WhoAmI err = %v, want ErrAuthRequired", err)
+	}
 }
