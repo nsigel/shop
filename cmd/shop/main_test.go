@@ -210,8 +210,7 @@ func TestRakutenWhoAmIUnauthenticatedOffline(t *testing.T) {
 }
 
 func TestRakutenLoginChallengeAndValidationCLI(t *testing.T) {
-	t.Run("non-interactive login returns RIAM PKCE challenge without launching a browser", func(t *testing.T) {
-		t.Setenv("SHOP_NO_BROWSER", "1")
+	t.Run("login without credentials returns RIAM PKCE challenge", func(t *testing.T) {
 		cfgDir := t.TempDir()
 		out, err := runCLI(t, cfgDir, "login", "rakuten", "--json")
 		if err != nil {
@@ -223,7 +222,7 @@ func TestRakutenLoginChallengeAndValidationCLI(t *testing.T) {
 		}
 		if res.Authenticated || res.Challenge == nil ||
 			!strings.Contains(res.Challenge.URL, "client_id=ichiba_android_long") ||
-			!strings.Contains(res.Challenge.Message, "browser=true") {
+			!strings.Contains(res.Challenge.Message, "callback=") {
 			t.Fatalf("unexpected login challenge: %+v", res)
 		}
 	})

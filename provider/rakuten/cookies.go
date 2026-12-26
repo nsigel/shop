@@ -51,14 +51,12 @@ func (cs *cartSession) reconcileAuthCookies(auth *authState) []cookieKey {
 				continue
 			}
 			var existingExp time.Time
-			if sc.cookie.Expires != "" {
-				if parsed, err := time.Parse(time.RFC3339, sc.cookie.Expires); err == nil {
-					if !parsed.After(now) {
-						delete(cs.cookies, k)
-						continue
-					}
-					existingExp = parsed
+			if parsed, ok := parseCookieExpiry(sc.cookie.Expires); ok {
+				if !parsed.After(now) {
+					delete(cs.cookies, k)
+					continue
 				}
+				existingExp = parsed
 			}
 			if isCheckoutAuthCookieFresher(existingExp, e.val, e.expiry) {
 				if cs.coversCheckoutBases(sc) {
@@ -103,7 +101,7 @@ func (cs *cartSession) coversCheckoutBases(sc sessionCookie) bool {
 	}
 	cartRoot := &url.URL{Scheme: cs.cartOrigin.Scheme, Host: cs.cartOrigin.Host, Path: "/"}
 	apiRoot := &url.URL{Scheme: cs.apiOrigin.Scheme, Host: cs.apiOrigin.Host, Path: "/"}
-	return cookieMatchesURL(sc, cartRoot) && cookieMatchesURL(sc, apiRoot)
+	return cs.cookieMatchesURL(sc, cartRoot) && cs.cookieMatchesURL(sc, apiRoot)
 }
 
 func (cs *cartSession) addStoredCookie(c storedCookie) {
@@ -154,12 +152,12 @@ func (cs *cartSession) absorbSetCookies(reqURL *url.URL, headers []string) (setK
 		var keyDomain, storedDomain string
 		var hostOnly bool
 		if norm := normalizeCookieDomain(parsed.Domain); norm != "" {
-			if !isAcceptableCookieDomain(norm, reqURL) {
+			if reqURL != nil && !cs.cookieDomainMatchesHost(norm, normalizeHost(reqURL.Hostname())) {
 				continue
 			}
 			keyDomain, storedDomain = norm, "."+norm
 		} else if reqURL != nil && reqURL.Hostname() != "" {
-			host := strings.ToLower(strings.TrimSuffix(reqURL.Hostname(), "."))
+			host := normalizeHost(reqURL.Hostname())
 			keyDomain, storedDomain, hostOnly = host, host, true
 		}
 
@@ -243,7 +241,7 @@ func (cs *cartSession) cookieHeaderForURL(targetURL *url.URL) string {
 	now := cs.store.now()
 	matched := make([]storedCookie, 0, len(cs.cookies))
 	for _, sc := range cs.cookies {
-		if !validStoredCookie(sc.cookie.Name, sc.cookie.Value) || isStoredCookieExpired(sc.cookie.Expires, now) || !cookieMatchesURL(sc, targetURL) {
+		if !validStoredCookie(sc.cookie.Name, sc.cookie.Value) || isStoredCookieExpired(sc.cookie.Expires, now) || !cs.cookieMatchesURL(sc, targetURL) {
 			continue
 		}
 		matched = append(matched, sc.cookie)
@@ -272,12 +270,21 @@ func validStoredCookie(name, val string) bool {
 	return err == nil
 }
 
-func isStoredCookieExpired(expires string, now time.Time) bool {
+func parseCookieExpiry(expires string) (time.Time, bool) {
 	if expires == "" {
-		return false
+		return time.Time{}, false
 	}
 	exp, err := time.Parse(time.RFC3339, expires)
-	return err == nil && !exp.After(now)
+	return exp, err == nil
+}
+
+func isStoredCookieExpired(expires string, now time.Time) bool {
+	exp, ok := parseCookieExpiry(expires)
+	return ok && !exp.After(now)
+}
+
+func normalizeHost(raw string) string {
+	return strings.ToLower(strings.TrimSuffix(raw, "."))
 }
 
 func normalizeCookieDomain(raw string) string {
@@ -306,22 +313,12 @@ func defaultCookiePath(reqURL *url.URL) string {
 	return "/"
 }
 
-func isAcceptableCookieDomain(cookieDom string, reqURL *url.URL) bool {
-	if cookieDom == "" {
-		return false
-	}
-	if reqURL == nil {
-		return true
-	}
-	return cookieDomainMatchesHost(cookieDom, strings.ToLower(strings.TrimSuffix(reqURL.Hostname(), ".")))
-}
-
-func cookieMatchesURL(sc sessionCookie, targetURL *url.URL) bool {
+func (cs *cartSession) cookieMatchesURL(sc sessionCookie, targetURL *url.URL) bool {
 	if targetURL == nil {
 		return true
 	}
-	reqHost := strings.ToLower(strings.TrimSuffix(targetURL.Hostname(), "."))
-	if sc.cookie.Secure && targetURL.Scheme == "http" && !isLoopbackHost(reqHost) {
+	reqHost := normalizeHost(targetURL.Hostname())
+	if sc.cookie.Secure && !strings.EqualFold(targetURL.Scheme, "https") && !(strings.EqualFold(targetURL.Scheme, "http") && cs.allowsLoopback(reqHost)) {
 		return false
 	}
 	if !cookiePathMatches(normalizeCookiePath(sc.cookie.Path), targetURL.Path) {
@@ -334,12 +331,33 @@ func cookieMatchesURL(sc sessionCookie, targetURL *url.URL) bool {
 	if sc.hostOnly {
 		return reqHost == cDom
 	}
-	return cookieDomainMatchesHost(cDom, reqHost)
+	return cs.cookieDomainMatchesHost(cDom, reqHost)
 }
 
-func cookieDomainMatchesHost(cookieDom, reqHost string) bool {
+func (cs *cartSession) cookieDomainMatchesHost(cookieDom, reqHost string) bool {
 	return domainMatchesHost(cookieDom, reqHost) ||
-		(isLoopbackHost(reqHost) && domainMatchesHost(canonicalDomain, cookieDom))
+		(cs.allowsLoopback(reqHost) && domainMatchesHost(canonicalDomain, cookieDom))
+}
+
+// allowsLoopback reports whether host is a loopback address explicitly
+// configured as an HTTP test endpoint on cs.store. Production defaultEndpoints
+// are all HTTPS rakuten.* origins, so this is always false in production.
+func (cs *cartSession) allowsLoopback(host string) bool {
+	if cs == nil || cs.store == nil || !isLoopbackHost(host) {
+		return false
+	}
+	for _, raw := range []string{
+		cs.store.endpoints.authBaseURL,
+		cs.store.endpoints.memberIDBaseURL,
+		cs.store.endpoints.cartBaseURL,
+		cs.store.endpoints.cartAddURL,
+		cs.store.endpoints.checkoutAPIBaseURL,
+	} {
+		if u, err := url.Parse(raw); err == nil && strings.EqualFold(u.Scheme, "http") && normalizeHost(u.Hostname()) == host {
+			return true
+		}
+	}
+	return false
 }
 
 func domainMatchesHost(domain, host string) bool {

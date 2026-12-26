@@ -167,7 +167,7 @@ func isAllowedSilentOrigin(u *url.URL) bool {
 	if strings.EqualFold(u.Scheme, "https") {
 		return true
 	}
-	return strings.EqualFold(u.Scheme, "http") && isLoopbackHost(strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")))
+	return strings.EqualFold(u.Scheme, "http") && isLoopbackHost(normalizeHost(u.Hostname()))
 }
 
 func (s *Store) validateSilentSSORedirect(baseURL *url.URL, rawLoc string) (string, bool) {

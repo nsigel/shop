@@ -281,12 +281,13 @@ func TestLoginLifecycle(t *testing.T) {
 			t.Fatalf("pending challenge changed: got %+v, want %+v", res2, res1)
 		}
 
-		// Cookie import keys are rejected cleanly.
+		// Cookie import and removed browser keys are rejected cleanly.
 		for _, bad := range []map[string]string{
 			{"password": "nope"},
 			{"cookies": "Rz=abc"},
 			{"cookies_file": "/tmp/cookies.json"},
 			{"rz": "abc"},
+			{"browser": "true"},
 			{"browser": "maybe"},
 		} {
 			_, err = env.store.Login(ctx, bad)
@@ -318,7 +319,7 @@ func TestLoginLifecycle(t *testing.T) {
 		}
 
 		// force=true starts a fresh challenge even when authenticated.
-		resForce, err := env.store.Login(ctx, map[string]string{"force": "true", "browser": "false"})
+		resForce, err := env.store.Login(ctx, map[string]string{"force": "true"})
 		if err != nil || resForce.Authenticated || resForce.Challenge == nil {
 			t.Fatalf("Login(force=true) = (%+v, %v)", resForce, err)
 		}
@@ -342,73 +343,8 @@ func TestLoginLifecycle(t *testing.T) {
 	})
 }
 
-func TestBrowserLoginAndSilentSSO(t *testing.T) {
+func TestSilentSSO(t *testing.T) {
 	ctx := context.Background()
-
-	t.Run("browser=true completes RIAM DPoP login and persists SSOCookies", func(t *testing.T) {
-		env := newMockAuthEnv(t)
-		origBrowserFn := runBrowserLoginFn
-		t.Cleanup(func() { runBrowserLoginFn = origBrowserFn })
-
-		var seenAuthURL, seenState string
-		runBrowserLoginFn = func(_ context.Context, _, authURL, expectedState, authHost string) (*browserLoginResult, error) {
-			seenAuthURL, seenState = authURL, expectedState
-			u, _ := url.Parse(authURL)
-			env.mu.Lock()
-			env.expectedChallenge = u.Query().Get("code_challenge")
-			env.mu.Unlock()
-			return &browserLoginResult{
-				callbackURL: redirectURI + "?state=" + url.QueryEscape(expectedState) + "&code=auth-code-123",
-				ssoCookies: []storedCookie{{
-					Name: "OSSO", Value: "osso-from-cdp", Domain: authHost, Path: "/sso",
-					Expires: env.now.Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339), Secure: true, HttpOnly: true,
-				}},
-			}, nil
-		}
-
-		res, err := env.store.Login(ctx, map[string]string{"browser": "true"})
-		if err != nil || !res.Authenticated || res.Account == nil || res.Account.AccountID != "user-sub-42" {
-			t.Fatalf("Login(browser=true) = (%+v, %v)", res, err)
-		}
-		if !strings.Contains(seenAuthURL, "client_id=ichiba_android_long") || seenState == "" {
-			t.Fatalf("browser login got unexpected URL/state: url=%q state=%q", seenAuthURL, seenState)
-		}
-		p := env.readPersistedAuth()
-		if p.RefreshToken != "rt-4" || len(p.SSOCookies) != 1 || p.SSOCookies[0].Name != "OSSO" {
-			t.Fatalf("persisted auth missing RT or SSOCookies: %+v", p)
-		}
-
-		// Explicit browser=true re-authenticates even when already logged in.
-		calls := 0
-		runBrowserLoginFn = func(_ context.Context, _, authURL, expectedState, authHost string) (*browserLoginResult, error) {
-			calls++
-			u, _ := url.Parse(authURL)
-			env.mu.Lock()
-			env.expectedChallenge = u.Query().Get("code_challenge")
-			env.mu.Unlock()
-			return &browserLoginResult{
-				callbackURL: redirectURI + "?state=" + url.QueryEscape(expectedState) + "&code=auth-code-123",
-			}, nil
-		}
-		if res2, err := env.store.Login(ctx, map[string]string{"browser": "true"}); err != nil || !res2.Authenticated || calls != 1 {
-			t.Fatalf("re-auth Login(browser=true) = (%+v, %v) calls=%d", res2, err, calls)
-		}
-	})
-
-	t.Run("extractCallbackFromCDPEvent catches responseReceivedExtraInfo and requestWillBeSent", func(t *testing.T) {
-		wantCB := redirectURI + "?code=c-123&state=st-ok"
-		ev1 := json.RawMessage(fmt.Sprintf(`{"headers":{"Location":%q}}`, wantCB))
-		if got := extractCallbackFromCDPEvent("Network.responseReceivedExtraInfo", ev1, "st-ok"); got != wantCB {
-			t.Fatalf("extraInfo = %q, want %q", got, wantCB)
-		}
-		if got := extractCallbackFromCDPEvent("Network.responseReceivedExtraInfo", ev1, "st-wrong"); got != "" {
-			t.Fatalf("wrong state matched: %q", got)
-		}
-		ev2 := json.RawMessage(fmt.Sprintf(`{"request":{"url":%q}}`, wantCB))
-		if got := extractCallbackFromCDPEvent("Network.requestWillBeSent", ev2, "st-ok"); got != wantCB {
-			t.Fatalf("requestWillBeSent = %q, want %q", got, wantCB)
-		}
-	})
 
 	t.Run("resolveSilentSSO handles direct 302, sessionAlign form, untrusted hosts, and non-HTTPS rejection", func(t *testing.T) {
 		var (
@@ -522,6 +458,33 @@ func TestBrowserLoginAndSilentSSO(t *testing.T) {
 		httpURL, _ := url.Parse("http://login.account.rakuten.com/sso/authorize/?client_id=test")
 		if _, err := sHTTP.resolveSilentSSO(ctx, &authState{SSOCookies: []storedCookie{{Name: "OSSO", Value: "v", Domain: "login.account.rakuten.com", Path: "/sso"}}}, httpURL, nil); !errors.Is(err, errSilentSSOInteractive) {
 			t.Fatalf("resolveSilentSSO over non-loopback HTTP = %v, want errSilentSSOInteractive", err)
+		}
+	})
+
+	t.Run("production endpoints reject loopback Secure and domain cookie relaxation", func(t *testing.T) {
+		prodStore, err := New(t.TempDir(), &http.Client{})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		cs := prodStore.initCartSession("")
+		cs.addStoredCookie(storedCookie{Name: "Rz", Value: "secret", Domain: ".rakuten.co.jp", Path: "/", Secure: true})
+		cs.addStoredCookie(storedCookie{Name: "Local", Value: "v", Domain: "127.0.0.1", Path: "/", Secure: true})
+
+		loopbackHTTP, _ := url.Parse("http://127.0.0.1:8080/cart/")
+		loopbackHTTPS, _ := url.Parse("https://127.0.0.1:8443/cart/")
+		rakutenHTTPS, _ := url.Parse("https://sp.cart.step.rakuten.co.jp/cart/")
+
+		if hdr := cs.cookieHeaderForURL(loopbackHTTP); hdr != "" {
+			t.Fatalf("production store sent cookies to http://127.0.0.1: %q", hdr)
+		}
+		if hdr := cs.cookieHeaderForURL(loopbackHTTPS); strings.Contains(hdr, "Rz=") {
+			t.Fatalf("production store leaked .rakuten.co.jp cookie to 127.0.0.1: %q", hdr)
+		}
+		if hdr := cs.cookieHeaderForURL(rakutenHTTPS); hdr != "Rz=secret" {
+			t.Fatalf("production store rakuten cookie header = %q, want Rz=secret", hdr)
+		}
+		if setKeys, _ := cs.absorbSetCookies(loopbackHTTP, []string{"Rz=evil; Domain=.rakuten.co.jp; Path=/"}); len(setKeys) != 0 {
+			t.Fatalf("production store absorbed .rakuten.co.jp cookie from loopback: %+v", setKeys)
 		}
 	})
 }

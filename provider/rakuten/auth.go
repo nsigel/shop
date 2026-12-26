@@ -131,11 +131,9 @@ func (s *Store) reloginHint() string {
 	return fmt.Sprintf("run 'shop login --store %s force=true'", s.handle)
 }
 
-// Login implements shop.Store.Login using Rakuten's RIAM OAuth 2.0 PKCE + DPoP
-// flow. On an interactive desktop terminal (or when browser=true is passed), it
-// launches Chromium over CDP to capture Rakuten's redirect and SSO session
-// automatically. Headless/non-TTY callers receive a non-blocking OAuth
-// challenge and complete login via callback='<redirect-url>'.
+// Login implements shop.Store.Login using Rakuten's request-based RIAM OAuth
+// 2.0 PKCE + DPoP flow: direct username/password login (capturing SSO cookies
+// for silent checkout), or non-blocking OAuth challenge + callback='<redirect-url>'.
 func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.LoginResult, error) {
 	parsed, err := parseLoginCreds(creds)
 	if err != nil {
@@ -164,62 +162,34 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 		return s.completeLogin(ctx, state, parsed.callback, parsed.code, parsed.state, nil)
 	}
 
-	var browserBin string
-	useBrowser := parsed.browser == "true"
-	if parsed.browser == "" {
-		browserBin, err = s.resolveAutoBrowser()
-		if err != nil {
-			return nil, err
-		}
-		useBrowser = browserBin != ""
-	}
-
-	// Explicit browser=true implies re-authentication so users recovering an
-	// expired session don't hit a silent no-op.
-	forceReauth := parsed.force || parsed.browser == "true"
-
-	pendingState, res, err := s.prepareLoginLocked(useBrowser, forceReauth)
-	if err != nil || !useBrowser || res.Authenticated {
-		return res, err
-	}
-
-	browserRes, err := runBrowserLoginFn(ctx, browserBin, res.Challenge.URL, pendingState.OAuthState, s.authHost())
-	if err != nil {
-		return nil, err
-	}
-
-	if err := s.acquireTokenSem(ctx); err != nil {
-		return nil, err
-	}
-	defer s.releaseTokenSem()
-
-	return s.completeLogin(ctx, pendingState, browserRes.callbackURL, "", "", browserRes.ssoCookies)
+	return s.prepareLoginLocked(parsed.force)
 }
 
-func (s *Store) prepareLoginLocked(useBrowser, forceReauth bool) (*authState, *shop.LoginResult, error) {
+func (s *Store) prepareLoginLocked(forceReauth bool) (*shop.LoginResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	state, err := s.loadAuthLocked()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if !forceReauth && state != nil && state.isAuthenticated() {
-		return nil, &shop.LoginResult{
+		return &shop.LoginResult{
 			Authenticated: true,
 			Account:       accountInfoFromState(state),
 		}, nil
 	}
 
 	now := s.now()
-	if !useBrowser && !forceReauth && state != nil && state.isPending() && !state.isPendingExpired(now) {
-		return state, &shop.LoginResult{
+	if !forceReauth && state != nil && state.isPending() && !state.isPendingExpired(now) {
+		return &shop.LoginResult{
 			Authenticated: false,
 			Challenge:     s.buildChallenge(state.CodeVerifier, state.OAuthState, state.PendingExpiresAt),
 		}, nil
 	}
 
-	return s.startChallengeLocked(now)
+	_, res, err := s.startChallengeLocked(now)
+	return res, err
 }
 
 // Logout implements shop.Store.Logout. It clears local credentials immediately
@@ -403,7 +373,6 @@ type loginCreds struct {
 	checkoutCallback string
 	code             string
 	state            string
-	browser          string
 	force            bool
 	username         string
 	password         string
@@ -437,12 +406,6 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 			parsed.username = strings.TrimSpace(v)
 		case "password":
 			parsed.password = v
-		case "browser":
-			b, err := strconv.ParseBool(strings.TrimSpace(v))
-			if err != nil {
-				return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "invalid browser value %q; expected true or false", v)
-			}
-			parsed.browser = strconv.FormatBool(b)
 		case "force":
 			f, err := strconv.ParseBool(strings.TrimSpace(v))
 			if err != nil {
@@ -450,18 +413,18 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 			}
 			parsed.force = f
 		default:
-			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, username, password, browser, or force", k)
+			return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "unsupported credential key %q; expected callback, checkout_callback, username, password, or force", k)
 		}
 	}
 
 	if hasCheckoutKey && parsed.checkoutCallback == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "checkout_callback URL is required")
 	}
-	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.hasPasswordCreds() || parsed.browser != "" || parsed.force) {
+	if parsed.checkoutCallback != "" && (parsed.hasOAuthCreds() || parsed.hasPasswordCreds() || parsed.force) {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine checkout_callback with other login parameters")
 	}
-	if (parsed.username != "" || parsed.password != "") && (parsed.hasOAuthCreds() || parsed.browser != "" || parsed.force) {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine username/password with callback, code, state, browser, or force")
+	if (parsed.username != "" || parsed.password != "") && (parsed.hasOAuthCreds() || parsed.force) {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "cannot combine username/password with callback, code, state, or force")
 	}
 	if parsed.username != "" && parsed.password == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "password is required with username")
@@ -478,8 +441,8 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 	if parsed.state != "" && parsed.callback == "" && parsed.code == "" {
 		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "state requires code or callback")
 	}
-	if (parsed.browser != "" || parsed.force) && parsed.hasOAuthCreds() {
-		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "browser/force cannot be combined with callback, code, or state")
+	if parsed.force && parsed.hasOAuthCreds() {
+		return loginCreds{}, shop.Errorf(shop.ErrInvalidInput, "force cannot be combined with callback, code, or state")
 	}
 
 	return parsed, nil
@@ -515,7 +478,7 @@ func (s *Store) buildChallenge(verifier, oauthState, expiresAt string) *shop.Cha
 	return &shop.Challenge{
 		URL:       authURL,
 		ExpiresAt: expiresAt,
-		Message:   fmt.Sprintf("Open the URL above (or run 'shop login %s browser=true' on desktop), then run: shop login %s callback='<redirect-url>'", providerName, providerName),
+		Message:   fmt.Sprintf("Open the URL above to sign in, then run: shop login %s callback='<redirect-url>'", providerName),
 	}
 }
 
