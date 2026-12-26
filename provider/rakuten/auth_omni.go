@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/saucesteals/shop"
@@ -26,120 +25,13 @@ const (
 	omniChallengeEmpty = 0
 )
 
-// Challenge holds the server-issued r10-challenger response from POST /util/gc.
-type Challenge struct {
-	ClientID   string
-	TrackingID string
-	PageType   string
-	Lang       string
-	CData      string
-	MData      string
-	Token      string
-	CType      int
-	CID        string
-}
-
-// ChallengeSession holds per-login solver state for a single Omni login flow.
-// Wire-encoded JSON payloads use json.RawMessage so callers preserve exact key
-// order verbatim. Returning nil omits that field or skips the optional step.
-type ChallengeSession interface {
-	// Rat returns the JSON-encoded rat payload sent to /util/gc and /v2/login/start.
-	Rat() json.RawMessage
-	// Bio returns the JSON-encoded bio counters sent to /v2/login/start.
-	Bio() json.RawMessage
-	// Solve resolves a challenge returned by POST /util/gc and returns cres.
-	Solve(ctx context.Context, ch Challenge) (cres string, err error)
-	// TelemetryPush returns the optional JSON payload POSTed to
-	// {challengerAPIBaseURL}/p?tracking_id=... between /v2/login/start and
-	// LOGIN_COMPLETE_PASSWORD. Returning nil skips the push.
-	TelemetryPush(cid string) json.RawMessage
-}
-
-// ChallengeProvider creates a per-login ChallengeSession for Omni login.
-type ChallengeProvider interface {
-	NewSession(ctx context.Context, trackingID, lang string) (ChallengeSession, error)
-}
-
-var (
-	defaultChallengeProviderMu sync.RWMutex
-	defaultChallengeProvider   ChallengeProvider
-)
-
-// SetDefaultChallengeProvider registers a package-wide ChallengeProvider used
-// by Store.Login(username, password) when no per-store provider is configured.
-// Call this from an init() or test setup to route CLI and Store logins through
-// auth_omni.go with a custom solver. Passing nil clears it.
-func SetDefaultChallengeProvider(p ChallengeProvider) {
-	defaultChallengeProviderMu.Lock()
-	defaultChallengeProvider = p
-	defaultChallengeProviderMu.Unlock()
-}
-
-func getDefaultChallengeProvider() ChallengeProvider {
-	defaultChallengeProviderMu.RLock()
-	defer defaultChallengeProviderMu.RUnlock()
-	return defaultChallengeProvider
-}
-
-// SetChallengeProvider configures the ChallengeProvider used for request-based
-// Omni login on this Store, overriding any package-wide default. Passing nil
-// clears the per-store override.
-func (s *Store) SetChallengeProvider(p ChallengeProvider) {
-	s.mu.Lock()
-	s.challengeProvider = p
-	s.mu.Unlock()
-}
-
-func (s *Store) activeChallengeProvider() ChallengeProvider {
-	s.mu.Lock()
-	p := s.challengeProvider
-	s.mu.Unlock()
-	if p != nil {
-		return p
-	}
-	return getDefaultChallengeProvider()
-}
-
-func (s *Store) hasChallengeProvider() bool {
-	return s.activeChallengeProvider() != nil
-}
-
-func (s *Store) newChallengeSession(ctx context.Context, trackingID, lang string) (ChallengeSession, error) {
-	p := s.activeChallengeProvider()
-	if p == nil {
-		return defaultChallengeSession{}, nil
-	}
-	sess, err := p.NewSession(ctx, trackingID, lang)
-	if err != nil {
-		return nil, err
-	}
-	if sess == nil {
-		return defaultChallengeSession{}, nil
-	}
-	return sess, nil
-}
-
-type defaultChallengeSession struct{}
-
-func (defaultChallengeSession) Rat() json.RawMessage                 { return nil }
-func (defaultChallengeSession) Bio() json.RawMessage                 { return nil }
-func (defaultChallengeSession) TelemetryPush(string) json.RawMessage { return nil }
-
-func (defaultChallengeSession) Solve(_ context.Context, ch Challenge) (string, error) {
-	if ch.CType == omniChallengeEmpty {
-		return "", nil
-	}
-	return "", shop.Errorf(
-		shop.ErrAuthFailed,
-		"rakuten r10-challenger issued %s challenge (ctype=%d) for %s; no solver configured (use browser login or SetChallengeProvider)",
-		omniChallengeTypeName(ch.CType), ch.CType, ch.PageType,
-	).WithDetails(map[string]any{
-		"ctype":         ch.CType,
-		"challengeType": omniChallengeTypeName(ch.CType),
-		"pageType":      ch.PageType,
-		"token":         ch.Token,
-		"cid":           ch.CID,
-	})
+// omniChallenge holds the server-issued r10-challenger response from POST /util/gc.
+type omniChallenge struct {
+	PageType string
+	MData    string
+	Token    string
+	CType    int
+	CID      string
 }
 
 // --- Omni JSON wire types (matching live login.account.rakuten.com traffic) ---
@@ -327,10 +219,7 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 		return s.completeLogin(ctx, pendingState, directCB, "", "", omni.cookies.exportCookies())
 	}
 
-	solver, err := s.newChallengeSession(ctx, omni.trackingID, omniUILocale)
-	if err != nil {
-		return nil, err
-	}
+	solver := newPowChallengeSession(now.UnixMilli())
 
 	authReq := buildOmniAuthorizeRequest(codeChallenge, pendingState.OAuthState)
 
@@ -351,8 +240,8 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 		UserID:            username,
 		AuthorizeRequest:  authReq,
 		Challenge:         omniChallengeField{Cres: startCres, Token: startCh.Token},
-		Bio:               rawJSONOrNil(solver.Bio()),
-		Rat:               rawJSONOrNil(solver.Rat()),
+		Bio:               rawJSONOrNil(solver.bioJSON()),
+		Rat:               rawJSONOrNil(solver.ratJSON()),
 		WebAuthnSupported: false,
 	}
 	if err := omni.postJSONInto(ctx, "/v2/login/start", startReq, &startResp); err != nil {
@@ -401,8 +290,8 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 	}
 
 	// Optional telemetry push to {challengerAPIBaseURL}/p (best-effort, matching <r10-challenger>).
-	if payload := rawJSONOrNil(solver.TelemetryPush(startCh.CID)); len(payload) > 0 {
-		omni.pushTelemetryBestEffort(ctx, payload)
+	if payload := rawJSONOrNil(solver.telemetryPush(startCh.CID)); len(payload) > 0 {
+		_ = omni.pushTelemetry(ctx, payload)
 	}
 
 	// Step 5: Mint & resolve LOGIN_COMPLETE_PASSWORD challenge.
@@ -414,7 +303,7 @@ func (s *Store) loginWithOmni(ctx context.Context, username, password string) (*
 	// Step 6: Submit password and capture SSO cookies + OAuth callback.
 	var completeResp omniLoginStepResponse
 	completeReq := omniLoginCompleteRequest{
-		UserKey:   strings.TrimSpace(password),
+		UserKey:   password,
 		Token:     flowToken,
 		Challenge: omniChallengeField{Cres: completeCres, Token: completeCh.Token},
 	}
@@ -485,7 +374,7 @@ func (o *omniSession) bootstrapAuthorize(ctx context.Context, rawAuthURL string)
 	return "", nil
 }
 
-func (o *omniSession) solveStepChallenge(ctx context.Context, solver ChallengeSession, pageType string) (Challenge, string, error) {
+func (o *omniSession) solveStepChallenge(ctx context.Context, solver *powChallengeSession, pageType string) (omniChallenge, string, error) {
 	gcPath := "/util/gc?" + url.Values{
 		"client_id":   {clientID},
 		"tracking_id": {o.trackingID},
@@ -495,9 +384,9 @@ func (o *omniSession) solveStepChallenge(ctx context.Context, solver ChallengeSe
 	if err := o.postJSONInto(ctx, gcPath, omniGCRequest{
 		PageType: pageType,
 		Lang:     omniUILocale,
-		Rat:      rawJSONOrNil(solver.Rat()),
+		Rat:      rawJSONOrNil(solver.ratJSON()),
 	}, &gcResp); err != nil {
-		return Challenge{}, "", err
+		return omniChallenge{}, "", err
 	}
 
 	// Live /util/gc responses wrap the challenge descriptor as
@@ -505,36 +394,34 @@ func (o *omniSession) solveStepChallenge(ctx context.Context, solver ChallengeSe
 	// the shape challengeCData was verified against from real traffic.
 	var cdata challengeCData
 	if strings.TrimSpace(gcResp.CData) != "" {
-		_ = json.Unmarshal([]byte(gcResp.CData), &cdata)
+		if err := json.Unmarshal([]byte(gcResp.CData), &cdata); err != nil {
+			return omniChallenge{}, "", shop.Errorf(shop.ErrStoreError, "rakuten /util/gc returned undecodable cdata: %v", err)
+		}
 	}
 
-	ch := Challenge{
-		ClientID:   clientID,
-		TrackingID: o.trackingID,
-		PageType:   pageType,
-		Lang:       omniUILocale,
-		CData:      gcResp.CData,
-		MData:      gcResp.MData,
-		Token:      gcResp.Token,
-		CType:      cdata.Body.Result.CType,
-		CID:        cdata.Body.Result.CID,
+	ch := omniChallenge{
+		PageType: pageType,
+		MData:    gcResp.MData,
+		Token:    gcResp.Token,
+		CType:    cdata.Body.Result.CType,
+		CID:      cdata.Body.Result.CID,
 	}
-	cres, err := solver.Solve(ctx, ch)
+	cres, err := solver.solve(ctx, ch)
 	if err != nil {
-		return Challenge{}, "", err
+		return omniChallenge{}, "", err
 	}
 	return ch, cres, nil
 }
 
-func (o *omniSession) pushTelemetryBestEffort(ctx context.Context, payload json.RawMessage) {
+func (o *omniSession) pushTelemetry(ctx context.Context, payload json.RawMessage) error {
 	base := strings.TrimRight(o.store.endpoints.challengerAPIBaseURL, "/")
 	if base == "" {
-		return
+		return nil
 	}
 	endpoint := base + "/p?tracking_id=" + url.QueryEscape(o.trackingID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return
+		return shop.Errorf(shop.ErrInternal, "build rakuten telemetry push: %v", err)
 	}
 	origin := o.originHeader()
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
@@ -549,10 +436,17 @@ func (o *omniSession) pushTelemetryBestEffort(ctx context.Context, payload json.
 
 	resp, err := o.store.client.Do(req)
 	if err != nil {
-		return
+		return shop.Errorf(shop.ErrNetwork, "rakuten telemetry push: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	raw, readErr := readResponseBody(resp, "rakuten telemetry push")
 	_ = resp.Body.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return mapHTTPStatusError(resp.StatusCode, "rakuten telemetry push", truncateBody(raw), false)
+	}
+	return nil
 }
 
 func (o *omniSession) postJSONInto(ctx context.Context, path string, body any, dest any) error {
@@ -570,7 +464,7 @@ func (o *omniSession) postJSONInto(ctx context.Context, path string, body any, d
 }
 
 func (o *omniSession) postJSON(ctx context.Context, path string, body any) ([]byte, error) {
-	payload, err := marshalOmniJSON(body)
+	payload, err := marshalFPJSON(body)
 	if err != nil {
 		return nil, shop.Errorf(shop.ErrInternal, "marshal rakuten %s request: %v", path, err)
 	}
@@ -617,11 +511,13 @@ func (o *omniSession) postJSON(ctx context.Context, path string, body any) ([]by
 		return nil, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		var errBody struct {
-			Error *omniAPIError `json:"error"`
-		}
-		if json.Unmarshal(raw, &errBody) == nil && errBody.Error != nil && (errBody.Error.Code != "" || errBody.Error.Message != "") {
-			return nil, mapOmniLoginError(errBody.Error)
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+			var errBody struct {
+				Error *omniAPIError `json:"error"`
+			}
+			if json.Unmarshal(raw, &errBody) == nil && errBody.Error != nil && (errBody.Error.Code != "" || errBody.Error.Message != "") {
+				return nil, mapOmniLoginError(errBody.Error)
+			}
 		}
 		return nil, mapHTTPStatusError(resp.StatusCode, "rakuten "+path, truncateBody(raw), false)
 	}
@@ -658,7 +554,10 @@ func (o *omniSession) resolveStepRedirect(ctx context.Context, resp *omniLoginSt
 func (o *omniSession) followAuthorizeRedirect(ctx context.Context, startURL *url.URL) (string, error) {
 	currentURL := startURL
 	for range maxCartRedirects {
-		if currentURL == nil || currentURL.User != nil ||
+		if currentURL == nil {
+			return "", shop.Errorf(shop.ErrStoreError, "rakuten login redirect targeted empty URL")
+		}
+		if currentURL.User != nil ||
 			!strings.EqualFold(currentURL.Scheme, o.authOrigin.Scheme) ||
 			!strings.EqualFold(currentURL.Host, o.authOrigin.Host) {
 			return "", shop.Errorf(shop.ErrStoreError, "rakuten login redirect targeted unexpected host %q", currentURL.Host)
@@ -746,16 +645,6 @@ func extractCallbackFromOmniPayload(payload json.RawMessage) string {
 		return redirectURI + "?" + vals.Encode()
 	}
 	return ""
-}
-
-func marshalOmniJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func rawJSONOrNil(raw json.RawMessage) json.RawMessage {

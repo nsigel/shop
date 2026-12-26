@@ -3,15 +3,21 @@ package rakuten
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
-	"math/rand"
+	"fmt"
+	randv2 "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
-	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/saucesteals/shop"
 )
 
 // The challenger regression fixtures were captured from a live Chrome session
@@ -69,6 +75,26 @@ func TestFPMurmurHash128KnownAnswers(t *testing.T) {
 		if got := powMurmurHash128(tc.input, tc.seed); got != tc.want {
 			t.Errorf("powMurmurHash128(%q, %d) = %q, want %q", tc.input, tc.seed, got, tc.want)
 		}
+		if len(tc.input) == powCandidateLength && isASCII(tc.input) {
+			var b [powCandidateLength]byte
+			copy(b[:], tc.input)
+			h1, h2 := powMurmurHash128Block16(b, tc.seed)
+			var out [16]byte
+			binary.BigEndian.PutUint64(out[0:8], h1)
+			binary.BigEndian.PutUint64(out[8:16], h2)
+			if got := hex.EncodeToString(out[:]); got != tc.want {
+				t.Errorf("powMurmurHash128Block16(%q, %d) = %q, want %q", tc.input, tc.seed, got, tc.want)
+			}
+		}
+	}
+
+	// Non-ASCII UTF-16 parity: low byte of each UTF-16 code unit must match
+	// an ASCII string with the same low bytes (e.g., U+3042 'あ' has low byte 0x42 'B').
+	if got, want := fpMurmurHash128("あ", 0), fpMurmurHash128("B", 0); got != want {
+		t.Errorf("non-ASCII fpMurmurHash128(\"あ\", 0) = %q, want %q (same low byte 0x42)", got, want)
+	}
+	if got, want := powMurmurHash128("あいう", 0), powMurmurHash128("BDF", 0); got != want {
+		t.Errorf("non-ASCII powMurmurHash128(\"あいう\", 0) = %q, want %q", got, want)
 	}
 }
 
@@ -155,29 +181,73 @@ func TestFpComponentsToString(t *testing.T) {
 // the server does: murmur3 x64 128 with the issued seed must start with mask.
 func TestSolvePowLiveChallenge(t *testing.T) {
 	challenge := powChallenge{Mask: "6756", Key: "bd", Seed: 4094747052}
-	solution, err := solvePow(challenge, rand.New(rand.NewSource(1)))
+	cres, err := solvePow(context.Background(), challenge, randv2.New(randv2.NewPCG(1, 2)))
 	if err != nil {
 		t.Fatalf("solvePow: %v", err)
 	}
-	if len(solution.Cres) != powCandidateLength {
-		t.Fatalf("solution length = %d, want %d", len(solution.Cres), powCandidateLength)
+	if len(cres) != powCandidateLength {
+		t.Fatalf("solution length = %d, want %d", len(cres), powCandidateLength)
 	}
-	if !strings.HasPrefix(solution.Cres, challenge.Key) {
-		t.Fatalf("solution %q does not start with key %q", solution.Cres, challenge.Key)
+	if !strings.HasPrefix(cres, challenge.Key) {
+		t.Fatalf("solution %q does not start with key %q", cres, challenge.Key)
 	}
-	hash := fpMurmurHash128(solution.Cres, challenge.Seed)
+	hash := fpMurmurHash128(cres, challenge.Seed)
 	if !strings.HasPrefix(hash, challenge.Mask) {
-		t.Fatalf("solution %q hash %q does not satisfy mask %q", solution.Cres, hash, challenge.Mask)
+		t.Fatalf("solution %q hash %q does not satisfy mask %q", cres, hash, challenge.Mask)
 	}
 }
 
-// TestSolvePowRejectsDegenerateChallenges guards the solver's input checks.
+// TestSolvePowRejectsDegenerateChallenges guards the solver's input checks
+// and context cancellation.
 func TestSolvePowRejectsDegenerateChallenges(t *testing.T) {
-	if _, err := solvePow(powChallenge{Mask: "0", Seed: 1}, rand.New(rand.NewSource(1))); err == nil {
+	rng := randv2.New(randv2.NewPCG(1, 2))
+	if _, err := solvePow(context.Background(), powChallenge{Mask: "0", Seed: 1}, rng); err == nil {
 		t.Fatal("expected error for missing key")
 	}
-	if _, err := solvePow(powChallenge{Key: "0123456789abcdef0", Mask: "0", Seed: 1}, rand.New(rand.NewSource(1))); err == nil {
-		t.Fatal("expected error for key that leaves no nonce room")
+	if _, err := solvePow(context.Background(), powChallenge{Key: "0123456789abcdef", Mask: "0", Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for 16-byte key leaving no nonce room")
+	}
+	if _, err := solvePow(context.Background(), powChallenge{Key: "0123456789abcdef0", Mask: "0", Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for >16-byte key")
+	}
+	if _, err := solvePow(context.Background(), powChallenge{Key: "あ", Mask: "0", Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for non-ASCII key")
+	}
+	if _, err := solvePow(context.Background(), powChallenge{Key: "bd", Mask: "675A", Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for uppercase hex mask")
+	}
+	if _, err := solvePow(context.Background(), powChallenge{Key: "bd", Mask: "ZZZZ", Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for non-hex mask")
+	}
+	if _, err := solvePow(context.Background(), powChallenge{Key: "bd", Mask: strings.Repeat("0", 33), Seed: 1}, rng); err == nil {
+		t.Fatal("expected error for mask longer than 32 hex chars")
+	}
+
+	// Verify ctx cancellation aborts mid-solve on an impossible mask.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, err := solvePow(ctx, powChallenge{Key: "bd", Mask: "00000000000000000000000000000000", Seed: 1}, rng)
+	assertShopErrorCode(t, err, shop.ErrNetwork)
+}
+
+func TestPowMaskMatchesLongPrefix(t *testing.T) {
+	// Live browser vector: "bdJGNfEaoXX9Yqef", seed 4094747052 -> "6756902df6a0ac3c335b472508cef3e9"
+	var b [powCandidateLength]byte
+	copy(b[:], "bdJGNfEaoXX9Yqef")
+	h1, h2 := powMurmurHash128Block16(b, 4094747052)
+	const fullHash = "6756902df6a0ac3c335b472508cef3e9"
+	for n := 1; n <= len(fullHash); n++ {
+		m, err := parsePowMask(fullHash[:n])
+		if err != nil {
+			t.Fatalf("parsePowMask(%q): %v", fullHash[:n], err)
+		}
+		if !m.matches(h1, h2) {
+			t.Fatalf("mask %q failed to match hash %q", fullHash[:n], fullHash)
+		}
+	}
+	m, _ := parsePowMask("6756902df6a0ac3c335b472508cef3e8")
+	if m.matches(h1, h2) {
+		t.Fatal("mismatched 32-char mask unexpectedly matched")
 	}
 }
 
@@ -282,14 +352,17 @@ func TestIsPowCType(t *testing.T) {
 }
 
 func TestGCRequestWireOrder(t *testing.T) {
-	rat := androidRat(defaultAndroidProfile())
-	body, err := marshalFPJSON(gcRequest{PageType: pageTypeLoginStart, Lang: "en-US", Rat: rat})
+	ratRaw, err := marshalFPJSON(androidRat(defaultAndroidProfile()))
+	if err != nil {
+		t.Fatalf("marshal rat: %v", err)
+	}
+	body, err := marshalFPJSON(omniGCRequest{PageType: omniPageLoginStart, Lang: omniUILocale, Rat: ratRaw})
 	if err != nil {
 		t.Fatalf("marshal gc request: %v", err)
 	}
 	wire := string(body)
 	for _, want := range []string{
-		`{"page_type":"LOGIN_START","lang":"en-US","rat":{`,
+		`{"page_type":"LOGIN_START","lang":"ja-JP","rat":{`,
 		`"hash":`,
 		`"components":{"fonts":`,
 		`"hashesOther":{"hashHardware":`,
@@ -324,10 +397,10 @@ func isHex32(s string) bool {
 	return true
 }
 
-// TestGetChallengeParsesLiveResponse replays the exact /util/gc response
-// captured from the live server (JWE cdata + mdata + token) through the
-// parser used by the live flow.
-func TestGetChallengeParsesLiveResponse(t *testing.T) {
+// TestSolveStepChallengeParsesLiveResponse replays the exact /util/gc response
+// captured from the live server (JWE cdata + mdata + token) through
+// omniSession.solveStepChallenge.
+func TestSolveStepChallengeParsesLiveResponse(t *testing.T) {
 	const cdata = `{"status":200,"body":{"status":"OK","result":{"cid":"eyJhbGciOiJBMjU2S1ciLCJlbmMiOiJBMjU2R0NNIn0.fG_NvjFlkwESthq1cfjUP1LjP6mW3pYa50-_UYFK3q6iMCSIOlPY0g.Lns4ErCszCEr2dzj.roNSm45nU16Cs2UBCkcUAMZuG9r4C2Gw9shEgaW94DMS2Sd1Tqj85VELZN5hu4w3J813Ubtk4UdpnZE2P01Y9ETksacWA-xRYRsERdwFIsksoSWlfuejV7USaR3x2j-MYVFmWtto0y_ihRXkdDkbeDHgoTbSI2FgPRVzBDPcVqsL5LBGHeyd-OodoEIAjDu5k898flk8ZrHlZVVSrDoSpSDtkUeO7CF-hAgKfGNcczHF8W_pUABCGXCozs6rj42wf_wxhK_fih-zxkxJ5PAIAnhg7IKGqmWu46845P4LU7oDqaNnCwdNSHMxvb14_msHuu4yFlr2EvnrEiwUMfWHMoY0UpaD-w.JyAjzjIif4m_WpycHtAU7Q","ctype":127,"ts":"2026-12-25T15:15:21.7942351Z"}}}`
 	const mdata = `{"status":200,"body":{"mask":"6756","key":"bd","seed":4094747052}}`
 	const token = "@St.ott-v3.IpQUXze7SertZZxDRqTf_lfSCRCKOLVh.Y45d9_dp_mnCExL-wjU4yKSu9ZOKzG_RueIBqkuKk1MCl5UCGcrsrJ2TlOQ59coQP0Scxx7MSJsWLHYnWumrqhnPAOYN7gIJWrA_yIg1rFkGgE5UkytTKCqU3uB82wN_kTeL-xwXZVJpmLu-gGZ46GL5JK639LN6dhM7klPiMnEjsecGs4cevDm9v1TFpRPx2rtRWhqHSXv1K9tJixb-P_ke6wPLQOk4qcOefl1f5R-BCLmQItCbg1Gv_cMhjIwunpL9TVdb-VrjYUZvcTzUcIn5yAyql7eAMevqTuBv8IL93NxGPHbLYqekrJ8InXMZBfY4ESwQSN77jhlTQ5NBPAHTlz3lSk82J8nKv4ZCgl6vUx7Uxlzff50dwjcFozY_UNXQnS_pwZ8WEpd2RvWY0smI0q_naoO7MaLTu9-dti9VIvF1jeP6Az5VOvTOh7TPMKAI1zn4iHS2Qyy8K7o8bwSZ_It7aNJiIYl6kXGD4jC2Kx50IrNEK-50ip0InKJaGAQyz7x1OG_BUE8X0FqQL5IbwdtU0V9jer1ONBsIGclJLWzl35KqQi89FlEMgJg7gxnMOjH6TvnBVZtyiiqRWTWxw_abAbHov6D6Rq9HX1wKERRO4B4fVpT1oqmUfh2aV1MID-LIiqPVljzDvuuUsXF5R3FLAOeFfzprKhqSVbHfdC18xAW0UD3HMZIRWme8xigdoI-cU_gYRPiyfG_B7q-LIUHVQUJTorwIoPvVtc5FeVl42vZEZQ3cuOYUUMMLKjU1r9gtDBFjD2uuff9WJDrpt277i6cePJgaVLhtUBrDG3ARJ-ANqxM9eFRjb8iczLDCJeH3OI5CLY-5AaUqnSN8nuwVHOK0qXe6W55BzbtJidc9hMf22-8ynQDUXl3yZst9lGaRZCnavzXZPbGiesHqaznMTTXzW9JuRk7xaJ9Ax89i_oEp5hx2pFmxaMn_r6W4bdMndGZSBTW0Z5QnX0eoc2UpzrD4CfvKY3Z_3UytBWWWQnvYxvF3k3Iew86RmAKRquBt3VmEWl6rguHk5PZfAhusdW2EVhGTuP8pIYYA1N3KtDD39xKGlFvkmBlwKc0Z0B4bgT1fx9KlSk4jmrXuTaLy3rB7tdBufCSS0cJbRmeYHvz7m_ieWxlfnFYOa943gsEi_j41qnKeoORMhQ"
@@ -342,40 +415,39 @@ func TestGetChallengeParsesLiveResponse(t *testing.T) {
 		if r.URL.Query().Get("tracking_id") == "" {
 			t.Error("tracking_id missing")
 		}
-		var req gcRequest
+		var req omniGCRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
-		if req.PageType != pageTypeLoginStart {
+		if req.PageType != omniPageLoginStart {
 			t.Errorf("page_type = %q", req.PageType)
 		}
-		_ = json.NewEncoder(w).Encode(challengeResponse{CData: cdata, MData: mdata, Token: token})
+		_ = json.NewEncoder(w).Encode(omniGCResponse{CData: cdata, MData: mdata, Token: token})
 	}))
 	defer srv.Close()
 
 	s := newChallengerTestStore(t)
 	s.endpoints.authBaseURL = srv.URL
 
-	issued, err := s.getChallenge(context.Background(), pageTypeLoginStart, "0d7bd4a2-97de-4c62-b5ef-71a71fa56a99", androidRat(defaultAndroidProfile()), nil)
+	omni, err := s.newOmniSession()
 	if err != nil {
-		t.Fatalf("getChallenge: %v", err)
+		t.Fatalf("newOmniSession: %v", err)
 	}
-	if issued.CData.Body.Result.CType != 127 {
-		t.Errorf("ctype = %d, want 127", issued.CData.Body.Result.CType)
-	}
-	if issued.MData != (powChallenge{Mask: "6756", Key: "bd", Seed: 4094747052}) {
-		t.Errorf("mdata = %+v", issued.MData)
-	}
-	if !strings.HasPrefix(issued.Token, "@St.ott-v3.") {
-		t.Errorf("token = %q", issued.Token)
-	}
+	omni.trackingID = "0d7bd4a2-97de-4c62-b5ef-71a71fa56a99"
+	solver := newPowChallengeSession(time.Now().UnixMilli())
 
-	solution, err := s.solveChallenge(issued)
+	ch, cres, err := omni.solveStepChallenge(context.Background(), solver, omniPageLoginStart)
 	if err != nil {
-		t.Fatalf("solveChallenge: %v", err)
+		t.Fatalf("solveStepChallenge: %v", err)
 	}
-	if !strings.HasPrefix(fpMurmurHash128(solution.Cres, issued.MData.Seed), issued.MData.Mask) {
-		t.Errorf("solution %q fails the mask check", solution.Cres)
+	if ch.CType != 127 {
+		t.Errorf("ctype = %d, want 127", ch.CType)
+	}
+	if !strings.HasPrefix(ch.Token, "@St.ott-v3.") {
+		t.Errorf("token = %q", ch.Token)
+	}
+	if !strings.HasPrefix(fpMurmurHash128(cres, 4094747052), "6756") {
+		t.Errorf("solution %q fails the mask check", cres)
 	}
 }
 
@@ -383,10 +455,10 @@ func TestGetChallengeParsesLiveResponse(t *testing.T) {
 // flow submits: password as user_key, the login/start token, and the freshly
 // solved challenge.
 func TestLoginCompleteRequestShape(t *testing.T) {
-	body := loginCompleteRequest{
+	body := omniLoginCompleteRequest{
 		UserKey:   "secret-password",
 		Token:     "@St.ott-v3.start",
-		Challenge: challengeField{Cres: "bdJGNfEaoXX9Yqef", Token: "@St.ott-v3.gc"},
+		Challenge: omniChallengeField{Cres: "bdJGNfEaoXX9Yqef", Token: "@St.ott-v3.gc"},
 	}
 	raw, err := marshalFPJSON(body)
 	if err != nil {
@@ -395,21 +467,6 @@ func TestLoginCompleteRequestShape(t *testing.T) {
 	want := `{"user_key":"secret-password","token":"@St.ott-v3.start","trust_device":false,"revoke_token":null,"challenge":{"cres":"bdJGNfEaoXX9Yqef","token":"@St.ott-v3.gc"},"passkey_creation_requested":false}`
 	if string(raw) != want {
 		t.Errorf("login/complete body = %s, want %s", raw, want)
-	}
-}
-
-// TestCallbackFromPayload covers the login/complete redirect extraction.
-func TestCallbackFromPayload(t *testing.T) {
-	got := callbackFromPayload(json.RawMessage(`["code=abc123","state=st-9"]`))
-	if got != redirectURI+"?code=abc123&state=st-9" {
-		t.Errorf("callbackFromPayload(list) = %q", got)
-	}
-	got = callbackFromPayload(json.RawMessage(`{"code":"abc123","state":"st-9"}`))
-	if got != redirectURI+"?code=abc123&state=st-9" {
-		t.Errorf("callbackFromPayload(obj) = %q", got)
-	}
-	if got := callbackFromPayload(json.RawMessage(`[]`)); got != "" {
-		t.Errorf("callbackFromPayload(empty) = %q, want empty", got)
 	}
 }
 
@@ -454,11 +511,11 @@ func TestRatMatchesBrowserComponentOrder(t *testing.T) {
 }
 
 // TestLiveChallengeRoundTrip performs the live r10-challenger flow against
-// login.account.rakuten.com with the synthesized rat and Go-implemented PoW
+// login.account.rakuten.com through the unified omniSession + built-in PoW
 // solver, using the same mimic transport as the provider. It mints a real
-// challenge, solves it, and submits v2/login/start exactly like the browser,
-// asserting the same server-side acceptance (200 + password step) observed in
-// real Chrome captures on this machine.
+// challenge, solves it, submits v2/login/start, and sends the /v1.0/p
+// telemetry push, asserting the same server-side acceptance (200 + password
+// step) observed in real Chrome captures.
 //
 // Opt-in: SHOP_RAKUTEN_LIVE=1 go test -run TestLiveChallengeRoundTrip
 func TestLiveChallengeRoundTrip(t *testing.T) {
@@ -477,281 +534,504 @@ func TestLiveChallengeRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	state, err := s.startHeadlessOAuthState()
-	if err != nil {
-		t.Fatalf("startHeadlessOAuthState: %v", err)
-	}
-	authorizeURL := s.buildAuthorizeURL(pkceChallenge(state.CodeVerifier), state.OAuthState)
-	cookies, err := s.openAuthorizeSession(ctx, authorizeURL)
-	if err != nil {
-		t.Fatalf("openAuthorizeSession: %v", err)
-	}
-	t.Logf("authorize OK, cookies: %v", cookieNames(cookies))
+	verifier, _ := generatePKCE()
+	oauthState := generateState()
+	codeChallenge := pkceChallenge(verifier)
+	authURL := s.buildAuthorizeURL(codeChallenge, oauthState)
 
-	authReq := authorizeRequest{
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
-		Scope:               riamScope,
-		ResponseType:        "code",
-		UILocales:           s.challengeLang(),
-		State:               state.OAuthState,
-		Display:             "page",
-		CodeChallenge:       pkceChallenge(state.CodeVerifier),
-		CodeChallengeMethod: "S256",
-		R10DisableIntra:     true,
-		R10ClientProfile:    riamProfile,
-		Resource:            riamResource,
+	omni, err := s.newOmniSession()
+	if err != nil {
+		t.Fatalf("newOmniSession: %v", err)
 	}
-	trackingID := newUUIDv4()
-	if _, err := s.postLoginAPI(ctx, http.MethodPost, "/v2/login", loginAPIRequest{AuthorizeRequest: authReq}, trackingID, cookies); err != nil {
+	if _, err := omni.bootstrapAuthorize(ctx, authURL); err != nil {
+		t.Fatalf("bootstrapAuthorize: %v", err)
+	}
+	t.Logf("authorize OK, trackingID=%s cookies=%d", omni.trackingID, len(omni.cookies.exportCookies()))
+
+	authReq := buildOmniAuthorizeRequest(codeChallenge, oauthState)
+	if _, err := omni.postJSON(ctx, "/v2/login", omniLoginInitRequest{AuthorizeRequest: authReq}); err != nil {
 		t.Fatalf("v2/login init: %v", err)
 	}
 	t.Log("v2/login init OK")
 
-	rat := androidRat(defaultAndroidProfile())
-	startChallenge, err := s.getChallenge(ctx, pageTypeLoginStart, trackingID, rat, cookies)
+	solver := newPowChallengeSession(time.Now().UnixMilli())
+	solveStart := time.Now()
+	startCh, startCres, err := omni.solveStepChallenge(ctx, solver, omniPageLoginStart)
 	if err != nil {
-		t.Fatalf("getChallenge: %v", err)
+		t.Fatalf("solveStepChallenge: %v", err)
 	}
-	t.Logf("challenge issued: ctype=%d cid=%.24s... mask=%q key=%q seed=%d token=%.24s...",
-		startChallenge.CData.Body.Result.CType, startChallenge.CData.Body.Result.CID,
-		startChallenge.MData.Mask, startChallenge.MData.Key, startChallenge.MData.Seed, startChallenge.Token)
-	if !isPowCType(startChallenge.CData.Body.Result.CType) {
-		t.Fatalf("live server issued non-PoW challenge type %d (bot protection escalated)", startChallenge.CData.Body.Result.CType)
-	}
+	t.Logf("challenge solved: ctype=%d cid=%.24s... cres=%q elapsed=%s token=%.24s...",
+		startCh.CType, startCh.CID, startCres, time.Since(solveStart).Round(time.Millisecond), startCh.Token)
 
-	solution, err := s.solveChallenge(startChallenge)
-	if err != nil {
-		t.Fatalf("solveChallenge: %v", err)
-	}
-	t.Logf("pow solved: cres=%q iterations=%d in %.1fms",
-		solution.Cres, solution.Iterations, solution.ExecutionMS)
-
-	bio := newBioCounters(time.Now().UnixMilli())
-
-	startResp := loginStartResponse{}
-	err = s.postLoginAPIInto(ctx, "/v2/login/start", loginStartRequest{
+	var startResp omniLoginStepResponse
+	err = omni.postJSONInto(ctx, "/v2/login/start", omniLoginStartRequest{
 		UserID:            "qa-bot-probe@rakuten.com",
 		AuthorizeRequest:  authReq,
-		Challenge:         challengeField{Cres: solution.Cres, Token: startChallenge.Token},
-		Bio:               bio,
-		Rat:               rat,
+		Challenge:         omniChallengeField{Cres: startCres, Token: startCh.Token},
+		Bio:               rawJSONOrNil(solver.bioJSON()),
+		Rat:               rawJSONOrNil(solver.ratJSON()),
 		WebAuthnSupported: false,
-	}, trackingID, cookies, &startResp)
+	}, &startResp)
 	if err != nil {
 		t.Fatalf("v2/login/start: %v", err)
 	}
 	t.Logf("v2/login/start accepted: type=%q types=%v token=%.24s...",
 		startResp.Type, startResp.Types, startResp.Token)
 
-	// Telemetry push to the challenger API, like the browser's getData().
-	if err := s.pushChallengeTelemetry(ctx, startChallenge.CData.Body.Result.CID, trackingID, bio); err != nil {
-		t.Errorf("telemetry push /v1.0/p rejected: %v", err)
-	} else {
-		t.Log("challenger /v1.0/p push accepted")
+	if payload := rawJSONOrNil(solver.telemetryPush(startCh.CID)); len(payload) > 0 {
+		if err := omni.pushTelemetry(ctx, payload); err != nil {
+			t.Errorf("telemetry push /v1.0/p rejected: %v", err)
+		} else {
+			t.Log("challenger /v1.0/p push accepted")
+		}
 	}
 
-	// Server-side validation gate: an accepted challenge yields the password
-	// step, exactly like the real browser session.
 	if startResp.Type != "password" {
 		t.Fatalf("live server did not accept the reversed challenge: type=%q", startResp.Type)
 	}
 }
 
-func cookieNames(cookies map[string]string) []string {
-	names := make([]string, 0, len(cookies))
-	for name := range cookies {
-		names = append(names, name)
+func BenchmarkPowMurmurHash128(b *testing.B) {
+	const input = "bdJGNfEaoXX9Yqef"
+	const seed = 4094747052
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = powMurmurHash128(input, seed)
 	}
-	sort.Strings(names)
-	return names
 }
 
-// TestHeadlessLoginFullFlow drives the complete headless login against a
-// scripted server that mimics the live endpoints, verifying the request
-// sequence and challenge submission end-to-end.
-func TestHeadlessLoginFullFlow(t *testing.T) {
-	const completeToken = "@St.ott-v3.session-token"
-	var sawChallengeRequests int
+func BenchmarkPowMurmurHash128Block16(b *testing.B) {
+	var input [powCandidateLength]byte
+	copy(input[:], "bdJGNfEaoXX9Yqef")
+	const seed = 4094747052
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = powMurmurHash128Block16(input, seed)
+	}
+}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/sso/authorize"):
-			w.Header().Set("Set-Cookie", "ODID=84e3c2bf-14f8-468a-99da-3150289c4d53; Path=/; Secure; HttpOnly")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("<html>login</html>"))
-		case r.URL.Path == "/p" || strings.HasSuffix(r.URL.Path, "/v1.0/p"):
-			var push pushRequest
-			if err := json.NewDecoder(r.Body).Decode(&push); err != nil {
-				t.Errorf("decode push: %v", err)
-			}
-			if !strings.HasPrefix(push.CID, "cid-LOGIN_START") {
-				t.Errorf("push cid = %q, want the login/start challenge cid", push.CID)
-			}
-			if push.BotD.IsBot {
-				t.Errorf("push botd = %+v, want non-bot", push.BotD)
-			}
-			if r.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
-				t.Errorf("push content-type = %q", r.Header.Get("Content-Type"))
-			}
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == "/v2/login":
-			_ = json.NewEncoder(w).Encode(map[string]any{"token": "", "agreement_links": map[string]any{}})
-		case r.URL.Path == "/util/gc":
-			sawChallengeRequests++
-			var req gcRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req.PageType != pageTypeLoginStart && req.PageType != pageTypeLoginCompletePass {
-				t.Errorf("gc page_type = %q", req.PageType)
-			}
-			if len(req.Rat.Components.order) != 37 {
-				t.Errorf("gc rat components = %d", len(req.Rat.Components.order))
-			}
-			cdata := `{"status":200,"body":{"status":"OK","result":{"cid":"cid-` + req.PageType + `","ctype":127,"ts":"now"}}}`
-			var mdata string
-			if sawChallengeRequests == 1 {
-				mdata = `{"status":200,"body":{"mask":"6756","key":"bd","seed":4094747052}}`
-			} else {
-				mdata = `{"status":200,"body":{"mask":"c0de","key":"ff","seed":123456789}}`
-			}
-			_ = json.NewEncoder(w).Encode(challengeResponse{CData: cdata, MData: mdata, Token: "@St.ott-v3.gc" + r.FormValue("tracking_id")})
-		case r.URL.Path == "/v2/login/start":
-			var req loginStartRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Errorf("decode start: %v", err)
-			}
-			if req.UserID != "user@example.com" {
-				t.Errorf("start user_id = %q", req.UserID)
-			}
-			if !strings.HasPrefix(req.Challenge.Cres, "bd") || len(req.Challenge.Cres) != powCandidateLength {
-				t.Errorf("start cres = %q", req.Challenge.Cres)
-			}
-			if !strings.HasPrefix(req.Challenge.Token, "@St.ott-v3.") {
-				t.Errorf("start challenge token = %q", req.Challenge.Token)
-			}
-			if req.Type != nil {
-				t.Errorf("start type should be null, got %q", *req.Type)
-			}
-			if req.Rat.Hash == "" || req.Rat.HashesOther.HashHardware == "" {
-				t.Error("start rat missing hashes")
-			}
-			if req.Bio.StartTime == 0 {
-				t.Error("start bio missing start_time")
-			}
-			if r.Header.Get("X-Correlation-ID") == "" {
-				t.Error("start missing X-Correlation-ID")
-			}
-			_ = json.NewEncoder(w).Encode(loginStartResponse{UserID: req.UserID, Token: completeToken, Type: "password", Types: []string{"password"}})
-		case r.URL.Path == "/v2/login/complete":
-			var req loginCompleteRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Errorf("decode complete: %v", err)
-			}
-			if req.UserKey != "hunter2" {
-				t.Errorf("complete user_key = %q", req.UserKey)
-			}
-			if req.Token != completeToken {
-				t.Errorf("complete token = %q", req.Token)
-			}
-			if !strings.HasPrefix(req.Challenge.Cres, "ff") || len(req.Challenge.Cres) != powCandidateLength {
-				t.Errorf("complete cres = %q", req.Challenge.Cres)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"redirect_uri": redirectURI + "?code=AUTHCODE&state=st-1",
-				"payload":      []string{"code=AUTHCODE", "state=st-1"},
-			})
-		default:
-			t.Errorf("unexpected path %q", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
+func BenchmarkSolvePow(b *testing.B) {
+	ch := powChallenge{Mask: "6756", Key: "bd", Seed: 4094747052}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		cres, err := solvePow(ctx, ch, randv2.New(randv2.NewPCG(1, 2)))
+		if err != nil {
+			b.Fatal(err)
 		}
+		_ = cres
+	}
+}
+
+// TestPowChallengeSessionPayloads verifies the wire payloads a built-in PoW
+// session hands to loginWithOmni: a browser-shaped rat that is stable for the
+// whole login, bio counters in the login APIs' field order, and the telemetry
+// push body in the web component's field order.
+func TestPowChallengeSessionPayloads(t *testing.T) {
+	sess := newPowChallengeSession(time.Now().UnixMilli())
+
+	rat := sess.ratJSON()
+	if len(rat) == 0 {
+		t.Fatal("ratJSON() is empty")
+	}
+	if again := sess.ratJSON(); !bytes.Equal(rat, again) {
+		t.Fatalf("ratJSON() not stable within a session")
+	}
+	want, err := marshalFPJSON(androidRat(defaultAndroidProfile()))
+	if err != nil {
+		t.Fatalf("marshal reference rat: %v", err)
+	}
+	if string(rat) != string(want) {
+		t.Errorf("ratJSON() differs from androidRat(defaultAndroidProfile())")
+	}
+	var parsed ratPayload
+	if err := json.Unmarshal(rat, &parsed); err != nil {
+		t.Fatalf("reparse ratJSON(): %v", err)
+	}
+	if len(parsed.Components.order) != 37 {
+		t.Errorf("rat wire components = %d, want 37", len(parsed.Components.order))
+	}
+	if _, ok := parsed.Components.get("canvas"); ok {
+		t.Error("wire rat must not carry canvas")
+	}
+	if !isHex32(parsed.Hash) || !isHex32(parsed.HashesOther.HashHardware) {
+		t.Errorf("rat hashes malformed: %q / %q", parsed.Hash, parsed.HashesOther.HashHardware)
+	}
+
+	bio := string(sess.bioJSON())
+	if !strings.HasPrefix(bio, `{"kp":`) ||
+		strings.Index(bio, `"mc":`) < strings.Index(bio, `"kp":`) ||
+		strings.Index(bio, `"mm":`) < strings.Index(bio, `"mc":`) ||
+		strings.Index(bio, `"start_time":`) < strings.Index(bio, `"mm":`) ||
+		!strings.HasSuffix(bio, `,"ts":2}`) {
+		t.Errorf("bio field order = %s, want kp,mc,mm,start_time,ts", bio)
+	}
+	var bioCounters bioCounters
+	if err := json.Unmarshal(sess.bioJSON(), &bioCounters); err != nil {
+		t.Fatalf("reparse bioJSON(): %v", err)
+	}
+	if bioCounters.KP < 24 || bioCounters.MC != 4 || bioCounters.MM < 12 || bioCounters.StartTime <= 0 {
+		t.Errorf("bio counters implausible: %+v", bioCounters)
+	}
+
+	if got := sess.telemetryPush(""); got != nil {
+		t.Errorf(`telemetryPush("") = %s, want nil`, got)
+	}
+	push := sess.telemetryPush("cid-LOGIN_START")
+	if !strings.HasPrefix(string(push), `{"cid":"cid-LOGIN_START","bio":{"start_time":`) {
+		t.Errorf("push field order = %s, want cid then start_time-first bio", push)
+	}
+	if !strings.HasSuffix(string(push), `,"botd":{"isBot":false,"botType":""}}`) {
+		t.Errorf("push botd = %s, want non-bot verdict", push)
+	}
+	var pushBody pushRequest
+	if err := json.Unmarshal(push, &pushBody); err != nil {
+		t.Fatalf("reparse telemetryPush(): %v", err)
+	}
+	if pushBody.CID != "cid-LOGIN_START" || pushBody.BotD.IsBot {
+		t.Errorf("push = %+v, want cid-LOGIN_START and non-bot", pushBody)
+	}
+	if pushBody.Bio.KP != bioCounters.KP || pushBody.Bio.StartTime != bioCounters.StartTime ||
+		pushBody.Bio.MC != bioCounters.MC || pushBody.Bio.MM != bioCounters.MM || pushBody.Bio.TS != bioCounters.TS {
+		t.Errorf("push bio %+v does not mirror session bio %+v", pushBody.Bio, bioCounters)
+	}
+}
+
+// TestPowChallengeSessionSolve covers EMPTY pass-through, PoW solving,
+// non-PoW rejection, malformed mdata, and context cancellation.
+func TestPowChallengeSessionSolve(t *testing.T) {
+	const liveMD = `{"status":200,"body":{"mask":"6756","key":"bd","seed":4094747052}}`
+
+	sess := newPowChallengeSession(time.Now().UnixMilli())
+	ctx := context.Background()
+
+	if cres, err := sess.solve(ctx, omniChallenge{CType: omniChallengeEmpty, PageType: omniPageLoginStart}); err != nil || cres != "" {
+		t.Fatalf("solve(EMPTY) = (%q, %v), want empty pass-through", cres, err)
+	}
+
+	for _, tc := range []struct {
+		ctype int
+		mdata string
+		key   string
+		mask  string
+		seed  uint32
+	}{
+		{127, liveMD, "bd", "6756", 4094747052},
+		{129, `{"status":200,"body":{"mask":"c0de","key":"ff","seed":123456789}}`, "ff", "c0de", 123456789},
+	} {
+		cres, err := sess.solve(ctx, omniChallenge{
+			CType: tc.ctype, MData: tc.mdata, PageType: omniPageLoginCompletePassword,
+			Token: "@St.ott-v3.gc", CID: "cid-1",
+		})
+		if err != nil {
+			t.Fatalf("solve(ctype=%d): %v", tc.ctype, err)
+		}
+		if len(cres) != powCandidateLength || !strings.HasPrefix(cres, tc.key) {
+			t.Errorf("solve(ctype=%d) cres = %q, want %d chars starting with %q", tc.ctype, cres, powCandidateLength, tc.key)
+		}
+		if hash := powMurmurHash128(cres, tc.seed); !strings.HasPrefix(hash, tc.mask) {
+			t.Errorf("cres %q hash %q does not satisfy mask %q", cres, hash, tc.mask)
+		}
+	}
+
+	for _, ctype := range []int{1, 15, 511, 8191, 16383} {
+		_, err := sess.solve(ctx, omniChallenge{CType: ctype, MData: liveMD, PageType: omniPageLoginStart, Token: "@St.ott-v3.x"})
+		assertShopErrorCode(t, err, shop.ErrAuthFailed)
+	}
+
+	_, err := sess.solve(ctx, omniChallenge{CType: 127, PageType: omniPageLoginStart})
+	assertShopErrorCode(t, err, shop.ErrStoreError)
+	_, err = sess.solve(ctx, omniChallenge{CType: 127, MData: `{"status":200,"body":{}}`, PageType: omniPageLoginStart})
+	assertShopErrorCode(t, err, shop.ErrStoreError)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = sess.solve(cancelled, omniChallenge{CType: 127, MData: liveMD, PageType: omniPageLoginStart})
+	assertShopErrorCode(t, err, shop.ErrNetwork)
+}
+
+// TestOmniSolveStepChallengeRejectsMalformedCData ensures undecodable cdata
+// from /util/gc surfaces an error instead of silently passing as EMPTY (ctype 0).
+func TestOmniSolveStepChallengeRejectsMalformedCData(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(omniGCResponse{CData: "{not-json", Token: "@St.ott-v3.x"})
 	}))
 	defer srv.Close()
 
 	s := newChallengerTestStore(t)
 	s.endpoints.authBaseURL = srv.URL
-	s.endpoints.challengerAPIBaseURL = srv.URL + "/v1.0"
-
-	state, err := s.startHeadlessOAuthState()
+	omni, err := s.newOmniSession()
 	if err != nil {
-		t.Fatalf("startHeadlessOAuthState: %v", err)
+		t.Fatalf("newOmniSession: %v", err)
+	}
+	omni.trackingID = "tid-1"
+	_, _, err = omni.solveStepChallenge(context.Background(), newPowChallengeSession(1), omniPageLoginStart)
+	assertShopErrorCode(t, err, shop.ErrStoreError)
+}
+
+// TestOmniPasswordLoginFullFlow drives Store.Login(username, password) against
+// a scripted Omni server with zero external wiring, verifying that passwords
+// with leading/trailing spaces are preserved verbatim, PoW challenges are
+// solved, telemetry is pushed, and OSSO/OSAT SSO cookies are persisted.
+func TestOmniPasswordLoginFullFlow(t *testing.T) {
+	const (
+		username   = "user@example.com"
+		password   = "  hunter2  "
+		flowToken  = "@St.ott-v3.flow"
+		trackingID = "0d7bd4a2-97de-4c62-b5ef-71a71fa56a99"
+		stickyHdr  = "sticky-1"
+		authCode   = "omni-auth-code"
+		startMD    = `{"status":200,"body":{"mask":"6756","key":"bd","seed":4094747052}}`
+		completeMD = `{"status":200,"body":{"mask":"c0de","key":"ff","seed":123456789}}`
+	)
+	startPuzzle := powChallenge{Mask: "6756", Key: "bd", Seed: 4094747052}
+
+	var (
+		mu               sync.Mutex
+		oauthState       string
+		gcMints          int
+		omniStarts       int
+		telemetryCid     string
+		telemetryTrackID string
+	)
+
+	cdataFor := func(pageType string) string {
+		return fmt.Sprintf(`{"status":200,"body":{"status":"OK","result":{"cid":"cid-%s","ctype":127,"ts":"now"}}}`, pageType)
 	}
 
-	authorizeURL := s.buildAuthorizeURL(pkceChallenge(state.CodeVerifier), state.OAuthState)
-	cookies, err := s.openAuthorizeSession(context.Background(), authorizeURL)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/sso/authorize":
+			w.Header().Set("Set-Cookie", "ODID=84e3c2bf-14f8-468a-99da-3150289c4d53; Path=/; HttpOnly")
+			w.Header().Set("X-Correlation-ID", trackingID)
+			w.Header().Set("X-Membership-Sticky", stickyHdr)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>login</html>"))
+
+		case "/v2/login":
+			var req struct {
+				AuthorizeRequest struct {
+					State string `json:"state"`
+				} `json:"authorize_request"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode v2/login: %v", err)
+			}
+			mu.Lock()
+			oauthState = req.AuthorizeRequest.State
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"token":"","agreement_links":{}}`))
+
+		case "/util/gc":
+			if r.URL.Query().Get("client_id") != clientID {
+				t.Errorf("gc client_id = %q", r.URL.Query().Get("client_id"))
+			}
+			if gotTracking := r.URL.Query().Get("tracking_id"); gotTracking != trackingID {
+				t.Errorf("omni gc tracking_id = %q, want the absorbed %q", gotTracking, trackingID)
+			}
+
+			var req struct {
+				PageType string     `json:"page_type"`
+				Lang     string     `json:"lang"`
+				Rat      ratPayload `json:"rat"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode gc: %v", err)
+				return
+			}
+			if req.Lang != omniUILocale {
+				t.Errorf("gc lang = %q, want %q", req.Lang, omniUILocale)
+			}
+			if len(req.Rat.Components.order) != 37 || !isHex32(req.Rat.Hash) {
+				t.Errorf("gc rat malformed (components=%d hash=%q)", len(req.Rat.Components.order), req.Rat.Hash)
+			}
+
+			mu.Lock()
+			gcMints++
+			mu.Unlock()
+			mdata := completeMD
+			if req.PageType == omniPageLoginStart {
+				mdata = startMD
+			} else if req.PageType != omniPageLoginCompletePassword {
+				t.Errorf("gc page_type = %q", req.PageType)
+			}
+			_ = json.NewEncoder(w).Encode(omniGCResponse{
+				CData: cdataFor(req.PageType), MData: mdata, Token: "@St.ott-v3.gc-" + req.PageType,
+			})
+
+		case "/v2/login/start":
+			var req struct {
+				UserID    string `json:"user_id"`
+				Challenge struct {
+					Cres  string `json:"cres"`
+					Token string `json:"token"`
+				} `json:"challenge"`
+				Bio json.RawMessage `json:"bio"`
+				Rat ratPayload      `json:"rat"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode start: %v", err)
+				return
+			}
+			if req.UserID != username {
+				t.Errorf("start user_id = %q", req.UserID)
+			}
+			if cres := req.Challenge.Cres; len(cres) != powCandidateLength || !strings.HasPrefix(cres, startPuzzle.Key) ||
+				!strings.HasPrefix(powMurmurHash128(cres, startPuzzle.Seed), startPuzzle.Mask) {
+				t.Errorf("start cres = %q, want a solved %q/%q puzzle", cres, startPuzzle.Mask, startPuzzle.Key)
+			}
+			if req.Challenge.Token != "@St.ott-v3.gc-"+omniPageLoginStart {
+				t.Errorf("start challenge token = %q", req.Challenge.Token)
+			}
+			if len(req.Rat.Components.order) != 37 || !isHex32(req.Rat.HashesOther.HashHardware) {
+				t.Errorf("start rat malformed: %+v", req.Rat)
+			}
+			if !json.Valid(req.Bio) || !strings.Contains(string(req.Bio), `"start_time":`) {
+				t.Errorf("start bio = %s, want counters with start_time", req.Bio)
+			}
+			if r.Header.Get("Accept") != "application/json" {
+				t.Errorf("omni start Accept = %q, want application/json", r.Header.Get("Accept"))
+			}
+			if r.Header.Get("Origin") != srv.URL || r.Header.Get("X-Membership-Sticky") != stickyHdr {
+				t.Errorf("omni start Origin/Sticky = %q/%q", r.Header.Get("Origin"), r.Header.Get("X-Membership-Sticky"))
+			}
+
+			mu.Lock()
+			omniStarts++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user_id": req.UserID, "token": flowToken, "type": "password", "types": []string{"password"},
+			})
+
+		case "/v1.0/p":
+			var push pushRequest
+			if err := json.NewDecoder(r.Body).Decode(&push); err != nil {
+				t.Errorf("decode push: %v", err)
+			}
+			if push.CID != "cid-"+omniPageLoginStart {
+				t.Errorf("push cid = %q, want the login/start challenge cid", push.CID)
+			}
+			if push.Bio.StartTime == 0 || push.BotD.IsBot {
+				t.Errorf("push = %+v, want counters and a non-bot verdict", push)
+			}
+			if r.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+				t.Errorf("push content-type = %q", r.Header.Get("Content-Type"))
+			}
+			mu.Lock()
+			telemetryCid, telemetryTrackID = push.CID, r.URL.Query().Get("tracking_id")
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+
+		case "/v2/login/complete":
+			var req struct {
+				UserKey   string `json:"user_key"`
+				Token     string `json:"token"`
+				Challenge struct {
+					Cres  string `json:"cres"`
+					Token string `json:"token"`
+				} `json:"challenge"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode complete: %v", err)
+				return
+			}
+			if req.UserKey != password {
+				t.Errorf("complete user_key = %q, want %q", req.UserKey, password)
+			}
+			if req.Token != flowToken {
+				t.Errorf("complete token = %q", req.Token)
+			}
+			if cres := req.Challenge.Cres; len(cres) != powCandidateLength || !strings.HasPrefix(cres, "ff") ||
+				!strings.HasPrefix(powMurmurHash128(cres, 123456789), "c0de") {
+				t.Errorf("complete cres = %q, want a solved c0de/ff puzzle", cres)
+			}
+			if req.Challenge.Token != "@St.ott-v3.gc-"+omniPageLoginCompletePassword {
+				t.Errorf("complete challenge token = %q", req.Challenge.Token)
+			}
+			w.Header().Add("Set-Cookie", "OSSO=osso-secret; Path=/")
+			w.Header().Add("Set-Cookie", "OSAT=osat-secret; Path=/")
+			mu.Lock()
+			state := oauthState
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"redirect_uri": redirectURI + "?code=" + authCode + "&state=" + url.QueryEscape(state),
+				"payload":      []string{"code=" + authCode, "state=" + state},
+			})
+
+		case "/sso/token":
+			_ = r.ParseForm()
+			_, _ = verifyDPoPWire(t, r, srv.URL+"/sso/token")
+			switch r.Form.Get("grant_type") {
+			case grantTypeAuthCode:
+				if r.Form.Get("code") != authCode || r.Form.Get("code_verifier") == "" || r.Form.Get("r10_cepk") == "" {
+					t.Errorf("auth_code form = %v", r.Form)
+				}
+				writeTokenJSON(w, http.StatusOK, "nonce-omni", tokenResponse{
+					AccessToken: "at-omni", RefreshToken: "rt-omni", ExpiresIn: 300,
+					IDToken: makeFakeIDToken(map[string]any{"sub": "omni-sub-1", "email": "omni@example.jp", "name": "Omni Taro"}),
+				})
+			case grantTypeTokenExchange:
+				reqType := r.Form.Get("requested_token_type")
+				writeTokenJSON(w, http.StatusOK, "nonce-omni-x", tokenResponse{
+					AccessToken: "cookie-" + reqType, RefreshToken: "rt-omni-2", ExpiresIn: 86400,
+				})
+			default:
+				t.Errorf("unexpected grant_type %q", r.Form.Get("grant_type"))
+				w.WriteHeader(http.StatusBadRequest)
+			}
+
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store, err := New(t.TempDir(), srv.Client())
 	if err != nil {
-		t.Fatalf("openAuthorizeSession: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	if cookies["ODID"] == "" {
-		t.Errorf("ODID cookie missing: %v", cookies)
-	}
+	store.endpoints.authBaseURL = srv.URL
+	store.endpoints.challengerAPIBaseURL = srv.URL + "/v1.0"
 
-	// Run headlessLogin's transport steps against the scripted server, but
-	// with a stand-in flow to avoid persisting real OAuth state.
-	authReq := authorizeRequest{
-		ClientID: clientID, RedirectURI: redirectURI, Scope: riamScope, ResponseType: "code",
-		UILocales: "en-US", State: state.OAuthState, Display: "page",
-		CodeChallenge: pkceChallenge(state.CodeVerifier), CodeChallengeMethod: "S256",
-		R10GuestLogin: false, R10DisableIntra: true, R10ClientProfile: riamProfile, Resource: riamResource,
-	}
-	if _, err := s.postLoginAPI(context.Background(), http.MethodPost, "/v2/login", loginAPIRequest{AuthorizeRequest: authReq}, state.OAuthState, cookies); err != nil {
-		t.Fatalf("v2/login: %v", err)
-	}
-
-	rat := androidRat(defaultAndroidProfile())
-	bio := newBioCounters(1798212194156)
-
-	startChallenge, err := s.getChallenge(context.Background(), pageTypeLoginStart, state.OAuthState, rat, cookies)
+	res, err := store.Login(context.Background(), map[string]string{"username": username, "password": password})
 	if err != nil {
-		t.Fatalf("getChallenge(start): %v", err)
+		t.Fatalf("Login: %v", err)
 	}
-	startSolution, err := s.solveChallenge(startChallenge)
+	if !res.Authenticated || res.Account == nil || res.Account.AccountID != "omni-sub-1" || res.Account.Email != "omni@example.jp" {
+		t.Fatalf("LoginResult = %+v, want the authenticated Omni account", res)
+	}
+
+	auth, err := store.loadAuthenticatedAuth()
 	if err != nil {
-		t.Fatalf("solveChallenge(start): %v", err)
+		t.Fatalf("loadAuthenticatedAuth: %v", err)
+	}
+	if !auth.hasFreshCookies(store.now()) {
+		t.Errorf("expected minted Rz/Ra/Rb cookies, got %+v", auth)
+	}
+	if !auth.hasSSOCookies(time.Now()) {
+		t.Fatalf("expected OSSO/OSAT SSO cookies for silent checkout, got %+v", auth.SSOCookies)
+	}
+	sso := map[string]string{}
+	for _, c := range auth.SSOCookies {
+		sso[c.Name] = c.Value
+	}
+	if sso["OSSO"] != "osso-secret" || sso["OSAT"] != "osat-secret" {
+		t.Errorf("SSO cookies = %v, want the captured OSSO/OSAT values", sso)
 	}
 
-	var startResp loginStartResponse
-	if err := s.postLoginAPIInto(context.Background(), "/v2/login/start", loginStartRequest{
-		UserID:           "user@example.com",
-		AuthorizeRequest: authReq,
-		Challenge:        challengeField{Cres: startSolution.Cres, Token: startChallenge.Token},
-		Bio:              bio,
-		Rat:              rat,
-	}, state.OAuthState, cookies, &startResp); err != nil {
-		t.Fatalf("v2/login/start: %v", err)
+	mu.Lock()
+	defer mu.Unlock()
+	if omniStarts != 1 {
+		t.Errorf("omni login/start runs = %d, want 1", omniStarts)
 	}
-	if startResp.Type != "password" || startResp.Token != completeToken {
-		t.Fatalf("login/start response = %+v", startResp)
+	if gcMints != 2 {
+		t.Errorf("challenge mints = %d, want 2 (LOGIN_START + LOGIN_COMPLETE_PASSWORD)", gcMints)
 	}
-
-	if err := s.pushChallengeTelemetry(context.Background(), startChallenge.CData.Body.Result.CID, state.OAuthState, bio); err != nil {
-		t.Fatalf("telemetry push: %v", err)
-	}
-
-	completeChallenge, err := s.getChallenge(context.Background(), pageTypeLoginCompletePass, state.OAuthState, rat, cookies)
-	if err != nil {
-		t.Fatalf("getChallenge(complete): %v", err)
-	}
-	completeSolution, err := s.solveChallenge(completeChallenge)
-	if err != nil {
-		t.Fatalf("solveChallenge(complete): %v", err)
-	}
-
-	var completeResp loginCompleteResponse
-	if err := s.postLoginAPIInto(context.Background(), "/v2/login/complete", loginCompleteRequest{
-		UserKey:   "hunter2",
-		Token:     startResp.Token,
-		Challenge: challengeField{Cres: completeSolution.Cres, Token: completeChallenge.Token},
-	}, state.OAuthState, cookies, &completeResp); err != nil {
-		t.Fatalf("v2/login/complete: %v", err)
-	}
-	if completeResp.Error != nil {
-		t.Fatalf("login/complete error: %+v", completeResp.Error)
-	}
-	if !strings.HasPrefix(completeResp.RedirectURI, redirectURI) || !strings.Contains(completeResp.RedirectURI, "code=AUTHCODE") {
-		t.Fatalf("login/complete redirect = %q", completeResp.RedirectURI)
-	}
-	if sawChallengeRequests != 2 {
-		t.Errorf("challenge requests = %d, want 2", sawChallengeRequests)
+	if telemetryCid == "" || telemetryTrackID != trackingID {
+		t.Errorf("telemetry push = (cid=%q tracking=%q), want the login/start cid and absorbed tracking id", telemetryCid, telemetryTrackID)
 	}
 }

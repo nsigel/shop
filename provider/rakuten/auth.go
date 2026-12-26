@@ -147,10 +147,7 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 	}
 
 	if parsed.hasPasswordCreds() {
-		if s.hasChallengeProvider() {
-			return s.loginWithOmni(ctx, parsed.username, parsed.password)
-		}
-		return s.loginWithPassword(ctx, parsed.username, parsed.password)
+		return s.loginWithOmni(ctx, parsed.username, parsed.password)
 	}
 
 	if parsed.hasOAuthCreds() {
@@ -439,7 +436,7 @@ func parseLoginCreds(creds map[string]string) (loginCreds, error) {
 		case "username":
 			parsed.username = strings.TrimSpace(v)
 		case "password":
-			parsed.password = strings.TrimSpace(v)
+			parsed.password = v
 		case "browser":
 			b, err := strconv.ParseBool(strings.TrimSpace(v))
 			if err != nil {
@@ -581,7 +578,9 @@ func (s *Store) completeLogin(ctx context.Context, state *authState, callback, c
 	if err != nil {
 		if next.DPoPNonce != state.DPoPNonce {
 			state.DPoPNonce = next.DPoPNonce
-			_ = s.saveAuth(state)
+			if cur, loadErr := s.loadAuth(); loadErr == nil && cur != nil && cur.isPending() && cur.OAuthState == state.OAuthState {
+				_ = s.saveAuth(state)
+			}
 		}
 		return nil, err
 	}

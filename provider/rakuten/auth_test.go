@@ -652,12 +652,12 @@ func TestOmniHelpers(t *testing.T) {
 	}
 
 	// JSON wire serialization preserves exact HTML chars & captured empty-string vs null fields.
-	raw, err := marshalOmniJSON(omniLoginStartRequest{
+	raw, err := marshalFPJSON(omniLoginStartRequest{
 		UserID:           "a&b<c>",
 		AuthorizeRequest: buildOmniAuthorizeRequest("ch", "st"),
 	})
 	if err != nil {
-		t.Fatalf("marshalOmniJSON: %v", err)
+		t.Fatalf("marshalFPJSON: %v", err)
 	}
 	s := string(raw)
 	for _, want := range []string{`"user_id":"a&b<c>"`, `"type":null`, `"linkage_token":""`, `"nonce":""`, `"r10_required_claims":""`} {
@@ -665,33 +665,20 @@ func TestOmniHelpers(t *testing.T) {
 			t.Errorf("serialized start request missing %s: %s", want, s)
 		}
 	}
-
-	// Default challenge session passes ctype=0 and refuses ctype=127 cleanly.
-	var def defaultChallengeSession
-	if cres, err := def.Solve(context.Background(), Challenge{CType: 0}); err != nil || cres != "" {
-		t.Fatalf("default Solve(ctype=0) = (%q, %v)", cres, err)
-	}
-	_, err = def.Solve(context.Background(), Challenge{CType: 127, PageType: omniPageLoginStart, Token: "@St.ott-v3.x"})
-	assertShopErrorCode(t, err, shop.ErrAuthFailed)
 }
 
 // TestOmniLiveLogin exercises Store.Login -> WhoAmI -> persisted SSO cookies
-// against live login.account.rakuten.com with the built-in PoW provider
-// registered process-wide via SetDefaultChallengeProvider (the same
-// registration the shop CLI performs) and SHOP_RAKUTEN_LIVE=1,
+// against live login.account.rakuten.com when SHOP_RAKUTEN_LIVE=1,
 // SHOP_RAKUTEN_USERNAME, and SHOP_RAKUTEN_PASSWORD are set.
 func TestOmniLiveLogin(t *testing.T) {
 	if os.Getenv("SHOP_RAKUTEN_LIVE") != "1" {
 		t.Skip("set SHOP_RAKUTEN_LIVE=1 with SHOP_RAKUTEN_USERNAME and SHOP_RAKUTEN_PASSWORD to run live Omni login")
 	}
 	user := strings.TrimSpace(os.Getenv("SHOP_RAKUTEN_USERNAME"))
-	pass := strings.TrimSpace(os.Getenv("SHOP_RAKUTEN_PASSWORD"))
+	pass := os.Getenv("SHOP_RAKUTEN_PASSWORD")
 	if user == "" || pass == "" {
 		t.Skip("SHOP_RAKUTEN_USERNAME and SHOP_RAKUTEN_PASSWORD are required")
 	}
-
-	SetDefaultChallengeProvider(NewPowChallengeProvider())
-	t.Cleanup(func() { SetDefaultChallengeProvider(nil) })
 
 	store, err := New(t.TempDir(), nil)
 	if err != nil {

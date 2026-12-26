@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	mathrand "math/rand"
-	"net/http"
-	"net/url"
-	"sort"
+	"math/bits"
+	randv2 "math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -72,88 +73,135 @@ func powMurmurHash128(input string, seed uint32) string {
 }
 
 func murmurHash128(input string, seed uint32, tailFallthrough bool) string {
-	units := utf16.Encode([]rune(input))
+	var h1, h2 uint64
+	if isASCII(input) {
+		h1, h2 = murmurHash128Raw(input, seed, tailFallthrough)
+	} else {
+		units := utf16.Encode([]rune(input))
+		lowBytes := make([]byte, len(units))
+		for i, u := range units {
+			lowBytes[i] = byte(u)
+		}
+		h1, h2 = murmurHash128Raw(lowBytes, seed, tailFallthrough)
+	}
+	var out [16]byte
+	binary.BigEndian.PutUint64(out[0:8], h1)
+	binary.BigEndian.PutUint64(out[8:16], h2)
+	return hex.EncodeToString(out[:])
+}
 
-	blockCount := len(units) / 16
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// powMurmurHash128Block16 hashes a 16-byte ASCII PoW candidate with zero
+// allocations. Because 16 bytes is exactly one block with no tail, both the
+// FingerprintJS and PoW-worker murmur3 x64 128 variants produce identical
+// (h1, h2) output.
+func powMurmurHash128Block16(b [powCandidateLength]byte, seed uint32) (uint64, uint64) {
 	h1 := uint64(seed)
 	h2 := uint64(seed)
 
-	word := func(i int) uint64 {
-		return uint64(units[i]&0xFF) | uint64(units[i+1]&0xFF)<<8 | uint64(units[i+2]&0xFF)<<16 | uint64(units[i+3]&0xFF)<<24
-	}
+	k1 := binary.LittleEndian.Uint64(b[0:8])
+	k2 := binary.LittleEndian.Uint64(b[8:16])
 
-	for b := 0; b < blockCount; b++ {
+	k1 = bits.RotateLeft64(k1*murmurC1, 31) * murmurC2
+	h1 ^= k1
+	h1 = bits.RotateLeft64(h1, 27) + h2
+	h1 = h1*5 + 0x52dce729
+
+	k2 = bits.RotateLeft64(k2*murmurC2, 33) * murmurC1
+	h2 ^= k2
+	h2 = bits.RotateLeft64(h2, 31) + h1
+	h2 = h2*5 + 0x38495ab5
+
+	return murmurFinalize(h1, h2, powCandidateLength)
+}
+
+func murmurHash128Raw[T ~string | ~[]byte](data T, seed uint32, tailFallthrough bool) (uint64, uint64) {
+	n := len(data)
+	blockCount := n / 16
+	h1 := uint64(seed)
+	h2 := uint64(seed)
+
+	for b := range blockCount {
 		l := b * 16
-		k1 := word(l+4)<<32 | word(l)
-		k2 := word(l+12)<<32 | word(l+8)
+		k1 := uint64(data[l]) | uint64(data[l+1])<<8 | uint64(data[l+2])<<16 | uint64(data[l+3])<<24 |
+			uint64(data[l+4])<<32 | uint64(data[l+5])<<40 | uint64(data[l+6])<<48 | uint64(data[l+7])<<56
+		k2 := uint64(data[l+8]) | uint64(data[l+9])<<8 | uint64(data[l+10])<<16 | uint64(data[l+11])<<24 |
+			uint64(data[l+12])<<32 | uint64(data[l+13])<<40 | uint64(data[l+14])<<48 | uint64(data[l+15])<<56
 
-		k1 = rotl64(k1*murmurC1, 31) * murmurC2
+		k1 = bits.RotateLeft64(k1*murmurC1, 31) * murmurC2
 		h1 ^= k1
-		h1 = rotl64(h1, 27) + h2
+		h1 = bits.RotateLeft64(h1, 27) + h2
 		h1 = h1*5 + 0x52dce729
 
-		k2 = rotl64(k2*murmurC2, 33) * murmurC1
+		k2 = bits.RotateLeft64(k2*murmurC2, 33) * murmurC1
 		h2 ^= k2
-		h2 = rotl64(h2, 31) + h1
+		h2 = bits.RotateLeft64(h2, 31) + h1
 		h2 = h2*5 + 0x38495ab5
 	}
 
-	tail := units[blockCount*16:]
+	tail := data[blockCount*16:]
 	t := len(tail)
-	k1 := uint64(0)
-	k2 := uint64(0)
+	var k1, k2 uint64
 	if tailFallthrough {
 		// Upstream FingerprintJS: the switch falls through every case below
 		// the tail length, mixing the accumulated bytes at the end of each
 		// 8-byte half.
 		switch {
 		case t > 14:
-			k2 ^= uint64(tail[14]&0xFF) << 48
+			k2 ^= uint64(tail[14]) << 48
 			fallthrough
 		case t > 13:
-			k2 ^= uint64(tail[13]&0xFF) << 40
+			k2 ^= uint64(tail[13]) << 40
 			fallthrough
 		case t > 12:
-			k2 ^= uint64(tail[12]&0xFF) << 32
+			k2 ^= uint64(tail[12]) << 32
 			fallthrough
 		case t > 11:
-			k2 ^= uint64(tail[11]&0xFF) << 24
+			k2 ^= uint64(tail[11]) << 24
 			fallthrough
 		case t > 10:
-			k2 ^= uint64(tail[10]&0xFF) << 16
+			k2 ^= uint64(tail[10]) << 16
 			fallthrough
 		case t > 9:
-			k2 ^= uint64(tail[9]&0xFF) << 8
+			k2 ^= uint64(tail[9]) << 8
 			fallthrough
 		case t > 8:
-			k2 ^= uint64(tail[8] & 0xFF)
-			k2 = rotl64(k2*murmurC2, 33) * murmurC1
+			k2 ^= uint64(tail[8])
+			k2 = bits.RotateLeft64(k2*murmurC2, 33) * murmurC1
 			h2 ^= k2
 			fallthrough
 		case t > 7:
-			k1 ^= uint64(tail[7]&0xFF) << 56
+			k1 ^= uint64(tail[7]) << 56
 			fallthrough
 		case t > 6:
-			k1 ^= uint64(tail[6]&0xFF) << 48
+			k1 ^= uint64(tail[6]) << 48
 			fallthrough
 		case t > 5:
-			k1 ^= uint64(tail[5]&0xFF) << 40
+			k1 ^= uint64(tail[5]) << 40
 			fallthrough
 		case t > 4:
-			k1 ^= uint64(tail[4]&0xFF) << 32
+			k1 ^= uint64(tail[4]) << 32
 			fallthrough
 		case t > 3:
-			k1 ^= uint64(tail[3]&0xFF) << 24
+			k1 ^= uint64(tail[3]) << 24
 			fallthrough
 		case t > 2:
-			k1 ^= uint64(tail[2]&0xFF) << 16
+			k1 ^= uint64(tail[2]) << 16
 			fallthrough
 		case t > 1:
-			k1 ^= uint64(tail[1]&0xFF) << 8
+			k1 ^= uint64(tail[1]) << 8
 			fallthrough
 		case t > 0:
-			k1 ^= uint64(tail[0] & 0xFF)
-			k1 = rotl64(k1*murmurC1, 31) * murmurC2
+			k1 ^= uint64(tail[0])
+			k1 = bits.RotateLeft64(k1*murmurC1, 31) * murmurC2
 			h1 ^= k1
 		}
 	} else {
@@ -162,17 +210,20 @@ func murmurHash128(input string, seed uint32, tailFallthrough bool) string {
 		// (into h1); all other cases compute into locals that are discarded.
 		switch t {
 		case 9:
-			k2 = uint64(tail[8] & 0xFF)
-			k2 = rotl64(k2*murmurC2, 33) * murmurC1
+			k2 = uint64(tail[8])
+			k2 = bits.RotateLeft64(k2*murmurC2, 33) * murmurC1
 			h2 ^= k2
 		case 1:
-			k1 = uint64(tail[0] & 0xFF)
-			k1 = rotl64(k1*murmurC1, 31) * murmurC2
+			k1 = uint64(tail[0])
+			k1 = bits.RotateLeft64(k1*murmurC1, 31) * murmurC2
 			h1 ^= k1
 		}
 	}
 
-	length := uint64(len(units))
+	return murmurFinalize(h1, h2, uint64(n))
+}
+
+func murmurFinalize(h1, h2, length uint64) (uint64, uint64) {
 	h1 ^= length
 	h2 ^= length
 	h1 += h2
@@ -181,11 +232,8 @@ func murmurHash128(input string, seed uint32, tailFallthrough bool) string {
 	h2 = fpMix64(h2)
 	h1 += h2
 	h2 += h1
-
-	return fmt.Sprintf("%08x%08x%08x%08x", uint32(h1>>32), uint32(h1), uint32(h2>>32), uint32(h2))
+	return h1, h2
 }
-
-func rotl64(v uint64, r uint) uint64 { return v<<r | v>>(64-r) }
 
 func fpMix64(k uint64) uint64 {
 	k ^= k >> 33
@@ -355,7 +403,7 @@ func fpComponentsToString(components map[string]fpComponent) string {
 	for name := range components {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	var b strings.Builder
 	for i, name := range names {
@@ -421,50 +469,118 @@ type powChallenge struct {
 	Seed uint32 `json:"seed"`
 }
 
-// powSolution is the worker result posted back as cres.
-type powSolution struct {
-	Cres        string  `json:"cres"`
-	Iterations  int     `json:"iterations"`
-	ExecutionMS float64 `json:"executionMs"`
+type powMask struct {
+	want1     uint64
+	shift1    uint
+	want2     uint64
+	shift2    uint
+	hasSecond bool
 }
 
-// solvePow brute-forces the r10-challenger PoW. Candidates are Key padded
-// with random alphanumerics to powCandidateLength, exactly like
-// Utils.randomStringGenerator in the web component.
-func solvePow(challenge powChallenge, rng *mathrand.Rand) (powSolution, error) {
+func parsePowMask(mask string) (powMask, error) {
+	if len(mask) == 0 || len(mask) > 32 {
+		return powMask{}, shop.Errorf(shop.ErrStoreError, "rakuten pow mask %q has invalid length %d", mask, len(mask))
+	}
+	var m powMask
+	n1 := min(len(mask), 16)
+	for i := range n1 {
+		nib, ok := parseHexNibble(mask[i])
+		if !ok {
+			return powMask{}, shop.Errorf(shop.ErrStoreError, "rakuten pow mask %q contains non-lowercase-hex character", mask)
+		}
+		m.want1 = (m.want1 << 4) | uint64(nib)
+	}
+	m.shift1 = uint(64 - 4*n1)
+
+	if len(mask) > 16 {
+		m.hasSecond = true
+		n2 := len(mask) - 16
+		for i := range n2 {
+			nib, ok := parseHexNibble(mask[16+i])
+			if !ok {
+				return powMask{}, shop.Errorf(shop.ErrStoreError, "rakuten pow mask %q contains non-lowercase-hex character", mask)
+			}
+			m.want2 = (m.want2 << 4) | uint64(nib)
+		}
+		m.shift2 = uint(64 - 4*n2)
+	}
+	return m, nil
+}
+
+func parseHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func (m powMask) matches(h1, h2 uint64) bool {
+	if h1>>m.shift1 != m.want1 {
+		return false
+	}
+	return !m.hasSecond || h2>>m.shift2 == m.want2
+}
+
+const powMaxIterations = 50_000_000
+
+// solvePow brute-forces the r10-challenger PoW and returns the winning cres.
+// Candidates are Key padded with random alphanumerics to powCandidateLength,
+// matching Utils.randomStringGenerator in the web component.
+func solvePow(ctx context.Context, challenge powChallenge, rng *randv2.Rand) (string, error) {
 	if challenge.Key == "" || challenge.Mask == "" {
-		return powSolution{}, shop.Errorf(shop.ErrStoreError, "rakuten pow challenge is missing key or mask")
+		return "", shop.Errorf(shop.ErrStoreError, "rakuten pow challenge is missing key or mask")
+	}
+	if !isASCII(challenge.Key) {
+		return "", shop.Errorf(shop.ErrStoreError, "rakuten pow key %q contains non-ASCII characters", challenge.Key)
 	}
 	if len(challenge.Key) >= powCandidateLength {
-		return powSolution{}, shop.Errorf(shop.ErrStoreError, "rakuten pow key %q leaves no room for a nonce", challenge.Key)
+		return "", shop.Errorf(shop.ErrStoreError, "rakuten pow key %q leaves no room for a nonce", challenge.Key)
+	}
+	mask, err := parsePowMask(challenge.Mask)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", shop.Errorf(shop.ErrNetwork, "rakuten pow solve cancelled: %v", err)
 	}
 
 	nonceStart := len(challenge.Key)
-	start := time.Now()
-	candidate := make([]byte, powCandidateLength)
-	copy(candidate, challenge.Key)
-	nonce := candidate[nonceStart:]
+	var candidate [powCandidateLength]byte
+	copy(candidate[:], challenge.Key)
+
+	const alphabetLen = uint64(len(powAlphabet))
 
 	for iterations := 1; ; iterations++ {
-		for i := range nonce {
-			nonce[i] = powAlphabet[rng.Intn(len(powAlphabet))]
+		if iterations&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", shop.Errorf(shop.ErrNetwork, "rakuten pow solve cancelled: %v", err)
+			}
 		}
-		hash := powMurmurHash128(string(candidate), challenge.Seed)
-		if strings.HasPrefix(hash, challenge.Mask) {
-			return powSolution{
-				Cres:        string(candidate),
-				Iterations:  iterations,
-				ExecutionMS: float64(time.Since(start).Microseconds()) / 1000,
-			}, nil
+		i := nonceStart
+		for ; i+1 < powCandidateLength; i += 2 {
+			r := rng.Uint64()
+			candidate[i] = powAlphabet[(uint64(uint32(r))*alphabetLen)>>32]
+			candidate[i+1] = powAlphabet[(uint64(r>>32)*alphabetLen)>>32]
 		}
-		if iterations == 50_000_000 {
-			return powSolution{}, shop.Errorf(shop.ErrStoreError, "rakuten pow challenge %q exceeded 50000000 iterations", challenge.Mask)
+		if i < powCandidateLength {
+			candidate[i] = powAlphabet[rng.IntN(len(powAlphabet))]
+		}
+		h1, h2 := powMurmurHash128Block16(candidate, challenge.Seed)
+		if mask.matches(h1, h2) {
+			return string(candidate[:]), nil
+		}
+		if iterations == powMaxIterations {
+			return "", shop.Errorf(shop.ErrStoreError, "rakuten pow challenge %q exceeded %d iterations", challenge.Mask, powMaxIterations)
 		}
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Challenge issuance (/util/gc)
+// Challenge envelopes & built-in PoW session
 // ---------------------------------------------------------------------------
 
 // challengeCData is the parsed cdata envelope returned by /util/gc.
@@ -490,149 +606,127 @@ type challengeMData struct {
 	} `json:"body"`
 }
 
-// issuedChallenge bundles everything needed to answer a challenge.
-type issuedChallenge struct {
-	CData challengeCData
-	MData powChallenge
-	Token string // "@St.ott-v3...."
+// pushBioCounters mirrors the web component's ChallengerEventData field order
+// (constructor order), which differs from the login APIs' bio encoding.
+type pushBioCounters struct {
+	StartTime int64 `json:"start_time"`
+	MC        int   `json:"mc"`
+	MM        int   `json:"mm"`
+	KP        int   `json:"kp"`
+	TS        int   `json:"ts"`
 }
 
-// challengeResponse is the raw /util/gc response body.
-type challengeResponse struct {
-	CData string `json:"cdata"`
-	MData string `json:"mdata"`
-	Token string `json:"token"`
+// pushBotD is the BotD verdict the web component collects and ships with the
+// telemetry push.
+type pushBotD struct {
+	IsBot   bool   `json:"isBot"`
+	BotType string `json:"botType"`
 }
 
-// gcRequest is the /util/gc request body.
-type gcRequest struct {
-	PageType string     `json:"page_type"`
-	Lang     string     `json:"lang"`
-	Rat      ratPayload `json:"rat"`
+// pushRequest is the body the web component POSTs to {capi}/p through
+// Utils.cFetch (text/plain content type).
+type pushRequest struct {
+	CID  string          `json:"cid"`
+	Bio  pushBioCounters `json:"bio"`
+	BotD pushBotD        `json:"botd"`
 }
 
-// pageType values observed in the Omni SPA for the password login lifecycle.
-const (
-	pageTypeLoginStart        = "LOGIN_START"
-	pageTypeLoginCompletePass = "LOGIN_COMPLETE_PASSWORD"
-)
+// powChallengeSession answers r10-challenger challenges for one Omni login.
+// The rat and bio counters are minted once per session so every /util/gc mint
+// and v2/login submission carries the same device identity, matching the Omni
+// SPA reusing one <r10-challenger> element across the login lifecycle.
+type powChallengeSession struct {
+	rat    json.RawMessage
+	bio    bioCounters
+	bioRaw json.RawMessage
+}
 
-// getChallenge mints a challenge via the Omni login proxy endpoint
-// POST /util/gc?client_id=<id>&tracking_id=<correlationID>.
-func (s *Store) getChallenge(ctx context.Context, pageType, trackingID string, rat ratPayload, cookies map[string]string) (*issuedChallenge, error) {
-	base := strings.TrimRight(s.endpoints.authBaseURL, "/")
-	endpoint := base + "/util/gc?client_id=" + url.QueryEscape(clientID) + "&tracking_id=" + url.QueryEscape(trackingID)
+func newPowChallengeSession(startTimeMS int64) *powChallengeSession {
+	bio := newBioCounters(startTimeMS)
+	ratRaw, _ := marshalFPJSON(androidRat(defaultAndroidProfile()))
+	bioRaw, _ := marshalFPJSON(bio)
+	return &powChallengeSession{
+		rat:    ratRaw,
+		bio:    bio,
+		bioRaw: bioRaw,
+	}
+}
 
-	body, err := marshalFPJSON(gcRequest{PageType: pageType, Lang: s.challengeLang(), Rat: rat})
-	if err != nil {
-		return nil, shop.Errorf(shop.ErrInternal, "marshal rakuten challenge request: %v", err)
-	}
+func (s *powChallengeSession) ratJSON() json.RawMessage { return s.rat }
+func (s *powChallengeSession) bioJSON() json.RawMessage { return s.bioRaw }
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, shop.Errorf(shop.ErrInternal, "build rakuten challenge request: %v", err)
+// solve resolves an Omni challenge: EMPTY (ctype 0) passes through unsolved,
+// PoW (ctype 127/128/129) is brute-forced and self-checked against the mask,
+// and interactive challenges (CAPTCHA, SMS, etc.) fail with ErrAuthFailed.
+func (s *powChallengeSession) solve(ctx context.Context, ch omniChallenge) (string, error) {
+	if ch.CType == omniChallengeEmpty {
+		return "", nil
 	}
-	setLoginAPIHeaders(req, s.endpoints.authBaseURL, cookies)
-
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, shop.Errorf(shop.ErrNetwork, "rakuten challenge request: %v", err)
+	if !isPowCType(ch.CType) {
+		return "", shop.Errorf(
+			shop.ErrAuthFailed,
+			"rakuten r10-challenger issued %s challenge (ctype=%d) for %s; the PoW solver only answers EMPTY and POW challenges (use OAuth callback login)",
+			omniChallengeTypeName(ch.CType), ch.CType, ch.PageType,
+		).WithDetails(map[string]any{
+			"ctype":         ch.CType,
+			"challengeType": omniChallengeTypeName(ch.CType),
+			"pageType":      ch.PageType,
+			"token":         ch.Token,
+			"cid":           ch.CID,
+		})
 	}
-	raw, readErr := readResponseBody(resp, "rakuten challenge")
-	closeErr := resp.Body.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, shop.Errorf(shop.ErrNetwork, "close rakuten challenge response: %v", closeErr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, mapHTTPStatusError(resp.StatusCode, "rakuten challenge", truncateBody(raw), false)
-	}
-
-	var challengeRaw challengeResponse
-	if err := json.Unmarshal(raw, &challengeRaw); err != nil {
-		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten challenge response: %v", err)
-	}
-
-	var cdata challengeCData
-	if err := json.Unmarshal([]byte(challengeRaw.CData), &cdata); err != nil {
-		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten challenge cdata: %v", err)
-	}
-	if cdata.Body.Status != "OK" || cdata.Body.Result.CID == "" {
-		return nil, shop.Errorf(shop.ErrStoreError, "rakuten challenge issuance failed (status %q)", cdata.Body.Status)
-	}
-	if !isPowCType(cdata.Body.Result.CType) {
-		return nil, shop.Errorf(shop.ErrStoreError, "rakuten issued challenge type %d (expected PoW 127)", cdata.Body.Result.CType)
+	if err := ctx.Err(); err != nil {
+		return "", shop.Errorf(shop.ErrNetwork, "rakuten pow solve for %s cancelled: %v", ch.PageType, err)
 	}
 
-	if challengeRaw.MData == "" {
-		return nil, shop.Errorf(shop.ErrStoreError, "rakuten pow challenge missing mdata")
-	}
 	var mdata challengeMData
-	if err := json.Unmarshal([]byte(challengeRaw.MData), &mdata); err != nil {
-		return nil, shop.Errorf(shop.ErrInternal, "parse rakuten challenge mdata: %v", err)
+	if err := json.Unmarshal([]byte(ch.MData), &mdata); err != nil {
+		return "", shop.Errorf(shop.ErrStoreError, "rakuten %s challenge (ctype=%d) carries undecodable mdata", ch.PageType, ch.CType)
+	}
+	if mdata.Body.Mask == "" || mdata.Body.Key == "" {
+		return "", shop.Errorf(shop.ErrStoreError, "rakuten %s challenge (ctype=%d) is missing its mdata puzzle", ch.PageType, ch.CType)
 	}
 
-	return &issuedChallenge{
-		CData: cdata,
-		MData: powChallenge{Mask: mdata.Body.Mask, Key: mdata.Body.Key, Seed: mdata.Body.Seed},
-		Token: challengeRaw.Token,
-	}, nil
-}
-
-// solveChallenge solves an issued PoW challenge and returns the cres answer
-// after a defensive self-check against the mask.
-func (s *Store) solveChallenge(challenge *issuedChallenge) (powSolution, error) {
-	if challenge == nil {
-		return powSolution{}, shop.Errorf(shop.ErrInternal, "no rakuten challenge to solve")
-	}
-	solution, err := solvePow(challenge.MData, mathrand.New(mathrand.NewSource(newChallengeSeed())))
+	pow := powChallenge{Mask: mdata.Body.Mask, Key: mdata.Body.Key, Seed: mdata.Body.Seed}
+	cres, err := solvePow(ctx, pow, newChallengeRNG())
 	if err != nil {
-		return powSolution{}, err
+		return "", err
 	}
-	if hash := powMurmurHash128(solution.Cres, challenge.MData.Seed); !strings.HasPrefix(hash, challenge.MData.Mask) {
-		return powSolution{}, shop.Errorf(shop.ErrInternal, "rakuten pow self-check failed")
+	if hash := powMurmurHash128(cres, pow.Seed); !strings.HasPrefix(hash, pow.Mask) {
+		return "", shop.Errorf(shop.ErrInternal, "rakuten pow self-check failed for %s", ch.PageType)
 	}
-	return solution, nil
+	return cres, nil
 }
 
-// challengeLang returns the locale code used in challenge and login requests.
-func (s *Store) challengeLang() string { return "en-US" }
-
-// setLoginAPIHeaders applies the header set the Omni SPA sends to its
-// login-account endpoints. The mimic transport supplies the TLS fingerprint,
-// HTTP/2 frame shape, header ordering, User-Agent, sec-ch-ua hints, and
-// Accept-Encoding; everything else mirrors the captured browser requests.
-func setLoginAPIHeaders(req *http.Request, authBaseURL string, cookies map[string]string) {
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "en-US")
-	req.Header.Set("Referer", strings.TrimRight(authBaseURL, "/")+"/")
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	req.Header.Set("Sec-Fetch-Mode", "cors")
-	req.Header.Set("Sec-Fetch-Dest", "empty")
-	if len(cookies) > 0 {
-		names := make([]string, 0, len(cookies))
-		for name := range cookies {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		var parts []string
-		for _, name := range names {
-			parts = append(parts, name+"="+cookies[name])
-		}
-		req.Header.Set("Cookie", strings.Join(parts, "; "))
+// telemetryPush builds the web component's getData() payload (bio counters in
+// push field order plus a non-bot BotD verdict). An empty cid skips the push.
+func (s *powChallengeSession) telemetryPush(cid string) json.RawMessage {
+	if cid == "" {
+		return nil
 	}
+	raw, err := marshalFPJSON(pushRequest{
+		CID: cid,
+		Bio: pushBioCounters{
+			StartTime: s.bio.StartTime, MC: s.bio.MC, MM: s.bio.MM, KP: s.bio.KP, TS: s.bio.TS,
+		},
+		BotD: pushBotD{IsBot: false, BotType: ""},
+	})
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
-func newChallengeSeed() int64 {
-	var b [8]byte
+func newChallengeRNG() *randv2.Rand {
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return time.Now().UnixNano()
+		now := uint64(time.Now().UnixNano())
+		return randv2.New(randv2.NewPCG(now, now^0x9e3779b97f4a7c15))
 	}
-	return int64(uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
-		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56)
+	return randv2.New(randv2.NewPCG(
+		binary.LittleEndian.Uint64(b[0:8]),
+		binary.LittleEndian.Uint64(b[8:16]),
+	))
 }
 
 // ---------------------------------------------------------------------------

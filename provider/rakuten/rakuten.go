@@ -210,8 +210,6 @@ type Store struct {
 	// concurrent double-commits of /order/commit.
 	placeOrderMu sync.Mutex
 
-	challengeProvider ChallengeProvider
-
 	mu  sync.Mutex
 	now func() time.Time
 }
