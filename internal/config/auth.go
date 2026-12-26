@@ -26,9 +26,10 @@ func LoadAuth(configDir, handle string) (json.RawMessage, error) {
 	return json.RawMessage(data), nil
 }
 
-// SaveAuth writes the auth state for a given store handle. The data is
-// provider-defined — the config layer treats it as opaque JSON.
-// Files are written with 0600 permissions.
+// SaveAuth atomically writes the auth state for a given store handle. The data
+// is provider-defined — the config layer treats it as opaque JSON.
+// Files are written with 0600 permissions via temp-file rename so concurrent
+// readers never observe partial JSON.
 func SaveAuth(configDir, handle string, data json.RawMessage) error {
 	dir := filepath.Join(configDir, authDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -36,8 +37,27 @@ func SaveAuth(configDir, handle string, data json.RawMessage) error {
 	}
 
 	path := authPath(configDir, handle)
+	tmp, err := os.CreateTemp(dir, ".auth-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp auth file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
 
-	return os.WriteFile(path, data, 0o600)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write temp auth file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp auth file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return fmt.Errorf("rename temp auth file: %w", err)
+	}
+	return nil
 }
 
 // DeleteAuth removes the auth file for a given store handle.

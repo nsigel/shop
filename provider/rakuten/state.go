@@ -1,0 +1,169 @@
+package rakuten
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/saucesteals/shop"
+	"github.com/saucesteals/shop/internal/config"
+)
+
+const (
+	nsCheckouts = "checkouts"
+	nsOrders    = "orders"
+)
+
+// checkoutState is the persisted checkout preview session. It stores the cart
+// hash for PlaceOrder's cart-change guard along with the checkout session
+// cookies, CSRF token, tab ID, and last page URL needed to call /order/commit.
+type checkoutState struct {
+	CheckoutID      string              `json:"checkoutId"`
+	AccountID       string              `json:"accountId,omitempty"`
+	SessionID       string              `json:"sessionId,omitempty"`
+	CartHash        string              `json:"cartHash"`
+	ShopIDs         []string            `json:"shopIds,omitempty"`
+	PrimaryShopID   string              `json:"primaryShopId,omitempty"`
+	CSRFToken       string              `json:"csrfToken,omitempty"`
+	TabID           string              `json:"tabId,omitempty"`
+	LastPageURL     string              `json:"lastPageUrl,omitempty"`
+	Cookies         []storedCookie      `json:"cookies,omitempty"`
+	Items           []shop.CartEntry    `json:"items,omitempty"`
+	Total           shop.Money          `json:"total"`
+	ShippingAddress *shop.Address       `json:"shippingAddress,omitempty"`
+	PaymentMethod   *shop.PaymentMethod `json:"paymentMethod,omitempty"`
+	CreatedAt       string              `json:"createdAt"`
+}
+
+// orderState is a persisted order record written after /order/commit succeeds.
+type orderState struct {
+	OrderID      string      `json:"orderId"`
+	CheckoutID   string      `json:"checkoutId"`
+	OrderNumbers []string    `json:"orderNumbers,omitempty"`
+	Total        *shop.Money `json:"total,omitempty"`
+	PlacedAt     string      `json:"placedAt"`
+}
+
+func (s *Store) saveJSONState(ns, key, label string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return shop.Errorf(shop.ErrInternal, "marshal %s state: %v", label, err)
+	}
+	if err := config.SaveState(s.configDir, s.handle, ns, key, data); err != nil {
+		return shop.Errorf(shop.ErrConfigError, "save %s: %v", label, err)
+	}
+	return nil
+}
+
+func (s *Store) saveCheckout(state *checkoutState) error {
+	if state == nil || strings.TrimSpace(state.CheckoutID) == "" {
+		return shop.Errorf(shop.ErrInternal, "checkout state missing checkoutId")
+	}
+	return s.saveJSONState(nsCheckouts, state.CheckoutID, "checkout", state)
+}
+
+func (s *Store) loadCheckout(checkoutID string) (*checkoutState, error) {
+	raw, err := config.LoadState(s.configDir, s.handle, nsCheckouts, checkoutID)
+	if err != nil {
+		return nil, shop.Errorf(shop.ErrConfigError, "load checkout: %v", err)
+	}
+	if raw == nil {
+		return nil, shop.Errorf(shop.ErrNotFound, "no checkout session for %s", checkoutID)
+	}
+
+	var state checkoutState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil, shop.Errorf(shop.ErrConfigError, "parse checkout state: %v", err)
+	}
+	if state.CheckoutID != checkoutID {
+		return nil, shop.Errorf(shop.ErrNotFound, "no checkout session for %s", checkoutID)
+	}
+	return &state, nil
+}
+
+func (s *Store) deleteCheckout(checkoutID string) error {
+	return config.DeleteState(s.configDir, s.handle, nsCheckouts, checkoutID)
+}
+
+func (s *Store) saveOrder(order *shop.Order, checkoutID string, orderNumbers []string) error {
+	state := orderState{
+		OrderID:      order.OrderID,
+		CheckoutID:   checkoutID,
+		OrderNumbers: orderNumbers,
+		PlacedAt:     order.PlacedAt,
+	}
+	if order.Total.Currency != "" {
+		total := order.Total
+		state.Total = &total
+	}
+	return s.saveJSONState(nsOrders, order.OrderID, "order", state)
+}
+
+// computeCartHash computes a deterministic SHA-256 hex digest over the sorted
+// canonical (shopId, itemId, variantId, quantity, price) tuples of active cart
+// entries.
+func computeCartHash(entries []shop.CartEntry) string {
+	tuples := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		shopID, itemID, variantID := cartEntryIdentity(entry)
+		var price int64
+		if entry.Product.Price != nil {
+			price = entry.Product.Price.Amount
+		}
+		tuples = append(tuples, fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", shopID, itemID, variantID, entry.Quantity, price))
+	}
+	slices.Sort(tuples)
+	sum := sha256.Sum256([]byte(strings.Join(tuples, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func cartEntryIdentity(entry shop.CartEntry) (shopID, itemID, variantID string) {
+	if ref, err := parseItemID(strings.TrimSpace(entry.Product.ID)); err == nil {
+		shopID = strconv.FormatInt(ref.ShopID, 10)
+		itemID = strconv.FormatInt(ref.ItemID, 10)
+		variantID = ref.VariantID
+	}
+	if attrs := entry.Product.Attributes; attrs != nil {
+		if shopID == "" || shopID == "0" {
+			shopID = formatAnyID(attrs["shopId"])
+		}
+		if itemID == "" || itemID == "0" {
+			itemID = formatAnyID(attrs["itemId"])
+		}
+		if variantID == "" {
+			variantID = formatAnyID(attrs["variantId"])
+		}
+	}
+	if itemID == "" || itemID == "0" {
+		itemID = strings.TrimSpace(entry.Product.ID)
+	}
+	return shopID, itemID, variantID
+}
+
+func formatAnyID(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	default:
+		return strings.TrimSpace(fmt.Sprint(x))
+	}
+}
+
+func generateCheckoutID(cartHash string) string {
+	var salt [16]byte
+	_, _ = rand.Read(salt[:])
+	h := sha256.New()
+	_, _ = h.Write([]byte(cartHash))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(salt[:])
+	return "rk_" + hex.EncodeToString(h.Sum(nil)[:12])
+}

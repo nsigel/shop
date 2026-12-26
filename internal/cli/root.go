@@ -98,7 +98,7 @@ func New() *cobra.Command {
 	_ = root.RegisterFlagCompletionFunc("store", c.completeStoreNames)
 	pf.BoolVar(&c.jsonOutput, "json", false, "force compact JSON output")
 	pf.BoolVar(&c.pretty, "pretty", false, "force pretty-printed JSON")
-	pf.BoolVar(&c.text, "text", false, "human-readable output (not for parsing)")
+	pf.BoolVar(&c.text, "text", false, "human-readable output")
 	pf.StringVar(&c.configPath, "config", "", "config directory path")
 	pf.DurationVar(&c.timeout, "timeout", 30*time.Second, "request timeout")
 

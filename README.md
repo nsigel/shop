@@ -121,10 +121,10 @@ shop reviews B0D1XD1ZV3 --sort helpful
 # Add to cart
 shop cart add B0D1XD1ZV3
 
-# Preview the order
+# Preview checkout
 shop checkout
 
-# Place it (⚠️ real money, real order)
+# Place the order
 shop order place <checkout-id>
 ```
 
@@ -134,35 +134,17 @@ That's the full flow. Search to doorstep, never leaving the terminal.
 
 ## How It Works
 
-### Provider Architecture
+Each store is implemented as a self-contained **provider** that speaks the store's native APIs over direct HTTP and normalizes responses into one JSON schema.
 
-Each store is implemented as a **provider** that reverse-engineers the store's public APIs. Providers normalize their upstream responses into a common JSON interface.
-
-### Amazon Provider
-
-The Amazon provider speaks **TVSS** (TV Shopping Service) — the internal API behind Amazon's Fire TV Shopping app at `tvss.amazon.com`.
-
-```
-┌──────────┐     device-code auth     ┌──────────────────┐
-│          │ ◄──────────────────────► │  Amazon Auth API │
-│   shop   │                          └──────────────────┘
-│   CLI    │     TVSS JSON API        ┌──────────────────┐
-│          │ ◄──────────────────────► │  tvss.amazon.com │
-└──────────┘                          └──────────────────┘
-```
-
-**Authentication** uses Amazon's device-code pairing flow — the same mechanism Fire TV uses. You get a code, enter it at `amazon.com/code`, and the CLI registers as a device on your account. No passwords ever touch the CLI.
-
-**Product data** comes from TVSS endpoints that return richly typed JSON — prices in minor units, structured variant dimensions, review distributions, full merchant info, and availability details.
-
-**Search** uses Amazon's mobile search for ASIN discovery and ranking, then enriches results through TVSS for structured data.
+- **Amazon** — device-code pairing (no passwords stored) with full catalog, cart, and checkout across 6 regions.
+- **Rakuten Ichiba** — anonymous catalog reads; password login for account, cart, and checkout on `rakuten.co.jp`.
+- **Facebook Marketplace** — anonymous, read-only local search and listing details.
 
 ### The approach
 
-- **No API keys** — stores don't offer public product APIs. We don't need them.
-- **Structured output** — API and HTML responses are normalized into JSON for scripts and agents.
-- **No browser** — No Puppeteer, no Playwright, no headless Chrome. Just HTTP.
-- **Native auth** — authenticated as a real device on your account, per-provider.
+- **No API keys** — no developer credentials or third-party scraping services required.
+- **Structured output** — consistent JSON across stores, or `--text` for human-readable output.
+- **Direct HTTP** — fast, single-binary requests with native per-store auth.
 
 ---
 
@@ -176,7 +158,7 @@ shop logout <store>      # Revoke credentials and clear tokens
 shop whoami              # Check current auth state
 ```
 
-Auth is provider-specific — each store uses its native auth mechanism (device code, OAuth, etc.). Run `login` twice: first call returns a challenge, second call (after completing it) finishes auth. State persists in `~/.config/shop/auth/` with `0600` permissions.
+Auth is per-store and saved in `~/.config/shop/auth/` with `0600` permissions. Amazon uses a two-step device code flow (`shop login amazon` twice); Rakuten takes `username=<email> password=<pass>`.
 
 ### Search
 
@@ -207,13 +189,11 @@ shop search "desk" --store facebook --filter latitude=30.2677 --filter longitude
 
 ### Facebook Marketplace
 
-Search responses include `nextCursor` when another native batch is available. Pass it with `--cursor` and the same query, sort, and filters to continue without replaying earlier result batches. Do not combine a cursor with `--page`; cursor responses use `page: 0` because the native token does not identify a page number. Numbered pagination remains supported. Search is stateless: supply `latitude` and `longitude` filters for one GraphQL request per native batch, with no HTML, JavaScript discovery, cookies, or provider caches. The `city` filter is no longer supported; existing callers must supply both coordinates. Explicit-coordinate search and pagination use pinned persisted-operation IDs, which need a code update if Facebook retires them. Callers combining batches should deduplicate listing IDs and stop when `hasMore` is false. Leave `--page-size` unset to retain every result in each native batch.
+Anonymous search and listing details (read-only — no login, cart, or checkout).
 
-The Go API exposes the same optional fields as `SearchQuery.Cursor` and `SearchResult.NextCursor`. Providers that do not support search cursors return `not_supported`. The Facebook client does not persist cookies, including when a supplied HTTP client has a cookie jar.
-
-Anonymous search and listing details. No login, cart, or checkout.
-
-Results request a center specified by paired latitude/longitude filters plus radius. Radius is miles unless suffixed with `km`; Facebook's default is 65 km. Location and radius are sent to Facebook; Shop does not geocode listing cities or remove outside-radius recommendations. No independent distance guarantee or `attributes.distanceKm` is provided. Network, authentication, and rate-limit failures remain errors, not empty results. Product-detail reads still use the listing HTML document.
+- Requires `--filter latitude=<lat>` and `--filter longitude=<lng>`. Optional: `radius=` (miles, or `km` suffix; default 65 km), `days_since_listed=1..365`, `shipping=true`.
+- `--sort newest` queries local-pickup listings and disables shipping unless `--filter shipping=true`. `--min-price` and `--max-price` apply.
+- Search responses include `nextCursor`; pass `--cursor` with the same query/filters to continue (cannot be combined with `--page`; cursor responses report `page: 0`). Numbered `--page` pagination also works.
 
 ```bash
 shop search "desk" --store facebook --filter latitude=30.2677 --filter longitude=-97.7475 --filter radius=15mi
@@ -221,8 +201,6 @@ shop search "desk" --store facebook --sort newest --filter latitude=30.2677 --fi
 shop search "desk" --store facebook --filter latitude=30.2677 --filter longitude=-97.7475 --filter radius=15mi --page 2
 shop product 2643088989483257 --store facebook
 ```
-
-`--sort newest` requests Facebook's newest local-pickup feed and disables shipping unless `--filter shipping=true`. `--filter days_since_listed=N` limits results by listing age (1–365 days). Search uses Facebook's native Marketplace GraphQL query with explicit city coordinates, radius, sort, and listing-age variables. Results include Facebook's Unix `creation_time` as `attributes.creationTime` when available. `--page` follows Facebook's native cursor batches using `loadNext(24)`. `--page-size` only caps the returned page locally and does not change Facebook's cursor boundaries. `hasMore` mirrors Facebook's next-cursor state. `--min-price` and `--max-price` apply.
 
 <details>
 <summary><strong>Example output</strong></summary>
@@ -248,13 +226,32 @@ shop product 2643088989483257 --store facebook
 
 </details>
 
+### Rakuten Ichiba
+
+Full shopping support for `rakuten.co.jp` (`--store rakuten` or `rakuten.co.jp`) with whole-JPY pricing.
+
+- **Auth**: `shop login rakuten username=<email> password=<pass>`. Catalog reads work without login.
+- **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, `brand_tags`, and `filters`.
+- **Reviews**: `--sort recent|helpful|rating`.
+- **Checkout**: uses account defaults automatically; override `--address`, `--payment`, `--shipping`, or `--coupon` with IDs returned by `addresses`, `payments`, and `checkout`. `addresses` and `payments` require an item in the cart. 3DS2 challenges return `store_error` with `details.requires3DS` and `details.redirectUrl`.
+
+```bash
+shop login rakuten username=<email> password=<pass>
+
+shop search "matcha" --store rakuten --min-price 1000 --filter free_shipping=true
+shop product <product-id> --store rakuten
+shop cart add <product-id> --store rakuten
+shop checkout --store rakuten
+shop order place <checkout-id> --store rakuten
+```
+
 ### Product Details
 
 ```bash
 shop product B0D1XD1ZV3
 ```
 
-Returns the full product record: title, brand, price, list price, images, specs, features, description, seller info, availability, and variant metadata. Product IDs are Amazon ASINs (10-character alphanumeric).
+Returns the full product record: title, brand, price, list price, images, specs, features, description, seller info, availability, and variant metadata. Pass any product ID returned by `shop search`.
 
 ### Variants
 
@@ -262,7 +259,7 @@ Returns the full product record: title, brand, price, list price, images, specs,
 shop variants B0D1XD1ZV3
 ```
 
-Returns variant dimensions (Color, Size, etc.) with all options and a `combinations` array mapping dimension values to ASINs and prices. Every permutation the product page shows, structured as data.
+Returns variant dimensions (Color, Size, etc.) with all options and a `combinations` array mapping dimension values to product IDs and prices.
 
 ### Reviews
 
@@ -271,16 +268,14 @@ shop reviews B0D1XD1ZV3
 shop reviews B0D1XD1ZV3 --sort recent --rating 5 --page 2
 ```
 
-Amazon reviews combine full web review text, native review IDs, verified-purchase flags, helpful votes and available images with TVSS aggregate ratings. The aggregate describes all product ratings, not just the selected star filter. `reviews` is always an array; `hasMore` follows Amazon’s continuation state. A body ending in an ellipsis is marked `attributes.possiblyTruncated` rather than assumed complete.
-
-Pagination follows the live review feed, not a fixed snapshot: new reviews can shift pages between commands. Unexpected responses and repeated pages return errors instead of silently reporting an empty or duplicate page. Native review IDs replace the old synthesized IDs; consumers that persist review IDs should account for that change.
+Returns product-wide aggregate ratings and paginated reviews. On Amazon, a truncated review body sets `attributes.possiblyTruncated`.
 
 <details>
 <summary><strong>Review flags</strong></summary>
 
-- `--sort` — `recent` or `helpful` for Amazon (`rating` is not supported)
+- `--sort` — `recent`, `helpful`, or `rating` (provider-dependent; Amazon supports `recent`/`helpful`)
 - `--rating` — Filter to specific star rating (1–5)
-- `--page` / `--page-size` — Pages 1–100; page size 1–100 (default 10). Later pages follow Amazon’s continuation cursors and may take longer.
+- `--page` / `--page-size` — Pages 1–100; page size 1–100 on Amazon (default 10), 1–30 on Rakuten (default 20).
 
 </details>
 
@@ -323,14 +318,11 @@ offer, or `nil` to use the provider-selected default.
 ### Checkout & Order
 
 ```bash
-# Preview — see totals, shipping, payment (does NOT charge)
 shop checkout
-
-# Place the order (⚠️ irreversible — real money)
 shop order place <checkout-id>
 ```
 
-The `checkout-id` comes from the checkout preview response. If the cart changes between preview and placement, the order is rejected — no surprise charges.
+`shop checkout` returns totals, selected address/payment/shipping, available options, and a `checkoutId`. If the cart changes before `shop order place <checkout-id>`, placement fails with `cart_changed`.
 
 <details>
 <summary><strong>Checkout flags</strong></summary>
@@ -352,14 +344,14 @@ shop track <tracking-number> --pretty
 shop track <tracking-number> | jq '.events[0]'
 ```
 
-Returns the tracking number, source, tracking URL, retrieval time, and scan history. `expectedDelivery` contains the source’s delivery estimate when available, not a guarantee. All supported carriers can expose an estimate; availability depends on the shipment. Each event includes its date, time, description, and location when available.
+Returns the tracking number, source, tracking URL, `fetchedAt`, optional `expectedDelivery`, and scan events (`date`, `time`, `description`, `location`).
 
-Save packages in a local shipment collection so you know what each number belongs to:
+Save packages locally under `state/shipments/<tracking-number>.json`:
 
 ```bash
 shop track add <tracking-number> --label "Desk equipment" \
   --merchant "Example Store" --order-id "ORDER001" --note "Office delivery"
-shop track list
+shop track list                       # Active + delivered today (offline)
 shop track list --all                 # Include older deliveries
 shop track refresh --delivered-since 2026-01-01
 shop track refresh                    # Refresh active + delivered today
@@ -367,33 +359,10 @@ shop track refresh <tracking-number>  # Refresh one saved shipment
 shop track remove <tracking-number>
 ```
 
-- `add` saves the number and optional attribution; it does not fetch tracking status. Duplicate numbers are rejected without overwriting the existing entry.
-- `list` returns saved entries offline. Use a saved `trackingNumber` with `shop track` to fetch its history.
-- `remove` deletes only the local entry; removing an absent number is harmless.
-- Lookups do not automatically save packages. Labels, merchant names, order IDs, and notes stay local.
-
-Tracking supports USPS, standard UPS, 12- or 15-digit FedEx numbers, GOFO US waybills (`GFUS` followed by 14 digits), and Yanwen Express waybills (`YWE` followed by 14 digits). Unsupported formats return `not_supported`; lookups do not fall back to another source.
-
-- USPS tracking is provided by Stamps.
-- GOFO US and Yanwen Express use their public tracking services without an account.
-- UPS uses its carrier tracking service.
-- FedEx uses its carrier API and depends on Deliveries for short-lived access tokens. Tokens are not stored.
-
-Results may be cached. `fetchedAt` is the retrieval time, not the time the carrier last checked the shipment; `freshness` remains `unknown`. Event times preserve timezone information when supplied. Shop does not start background monitoring.
-
-`--timeout`, `--json`, `--pretty`, `--text`, and `--config` apply. `--store` does not.
-
-#### Refresh summaries
-
-Each shipment is stored as one JSON record in `state/shipments/<tracking-number>.json`, with attribution and a `tracking` snapshot holding the last successful lookup and its scan events. `track list` reads these records offline.
-
-`shop track refresh` looks up selected saved shipments and returns `{total, refreshed, failed, shipments}`. Each shipment includes its saved attribution, `latest` scan, `fetchedAt`, tracking URL, `freshness`, and `refreshed` flag. Failed entries include a structured `error` and retain the previous successful snapshot when one exists; never present those as newly refreshed.
-
-Ordinary `shop track <tracking-number>` remains a one-off lookup. Refreshing an unsaved number returns `not_found`. An empty collection returns an empty summary without network requests.
-
-`list` and batch `refresh` default to undelivered shipments plus deliveries dated today. Use `--all` for every saved shipment or `--delivered-since YYYY-MM-DD` for an inclusive delivery-date cutoff; these flags cannot be combined. Explicit-number refreshes always run. Filtering uses the latest saved scan, not fetch time; unknown statuses/dates remain included. Dates with offsets are compared in the CLI host’s local timezone; dates without offsets retain the carrier’s calendar date. Newly discovered deliveries remain in that refresh’s output, even when dated earlier. Records are never deleted by filtering.
-
-The CLI timeout applies to the whole batch. Partial failures still produce the summary on stdout and return exit 51 with an error on stderr. A successful refresh means the source responded successfully, not that it contacted the carrier just now. No background polling is started.
+- Supports USPS, UPS, 12- or 15-digit FedEx, GOFO US (`GFUS` + 14 digits), and Yanwen Express (`YWE` + 14 digits). Unsupported formats return `not_supported`.
+- `track <number>` looks up scans without saving. `add` saves local metadata only (duplicates return `invalid_input`). `remove` is idempotent.
+- `list` and batch `refresh` default to undelivered shipments plus deliveries dated today; use `--all` or `--delivered-since YYYY-MM-DD` to widen the filter.
+- `refresh` returns `{total, refreshed, failed, shipments}`. Failed entries retain their previous snapshot with `refreshed: false` and an `error` object, exiting `51` on partial failure. `--timeout` applies to the whole batch; `--store` is ignored.
 
 ### Account
 
@@ -426,63 +395,15 @@ shop capabilities                     # What the store supports
 
 ## Output Format
 
-Data commands output **JSON to stdout by default**: pretty-printed when interactive,
-compact when piped. Override with `--json` or `--pretty`. Existing JSON fields,
-exit codes, and saved state are unchanged.
-
-Use `--text` for plain, human-readable output. It works even when redirected. Set an environment default in your shell:
-
-```bash
-export SHOP_OUTPUT=text
-```
-
-`SHOP_OUTPUT` accepts `text`, `json` (compact), or `pretty` (indented JSON).
-Precedence is explicit output flags, then `SHOP_OUTPUT`, then saved JSON
-formatting preferences. For example, `shop track list --json` still emits JSON
-when `SHOP_OUTPUT=text`. An explicit false flag such as `--text=false` disables
-the environment/config output default for that invocation. Unset or empty
-`SHOP_OUTPUT` keeps the existing behavior; invalid values are rejected unless
-an explicit output flag overrides them. Help, completion,
-and `shop skill` keep their native output.
+Data commands output **JSON to stdout by default** (pretty-printed when interactive, compact when piped). Override with `--json`, `--pretty`, or `--text`, or set `SHOP_OUTPUT=text|json|pretty` (explicit flags take precedence).
 
 ```bash
 shop search "coffee" --text
-shop product <product-id> --text
-shop cart view --text
-shop track list --text
-shop track refresh --text
-```
-
-Text views show product IDs and links, prices with currency codes, pagination
-hints, checkout totals and warnings, and shipment estimates separately from scan
-times. Failed refreshes identify the previous saved data as not refreshed.
-Empty collections are explicit. No colors, terminal control sequences, or
-terminal-width-dependent layouts are emitted.
-
-For example, a saved shipment with no scans yet:
-
-```text
-Saved shipments (1)
-
-Desk equipment
-  Tracking: <tracking-number>
-  Merchant: Example Store
-  Status: Not refreshed yet
-```
-
-Text is a display format, not a stable scripting interface. Use JSON for all
-fields, including provider-specific attributes, and for parsing.
-
-```bash
-# Pretty in terminal
-shop search "coffee"
-
-# Compact for piping (auto-detected)
 shop search "coffee" | jq '.products[] | {title, price}'
-
-# Force compact
 shop search "coffee" --json
 ```
+
+`--text` is a plain human-readable view; use JSON for scripting.
 
 ### Money
 
@@ -585,14 +506,10 @@ Also accepts raw domains (`amazon.co.uk`, `amazon.de`), `SHOP_STORE` env var, or
                     │  PlaceOrder · Addresses · Payments      │
                     └──────────────────┬──────────────────────┘
                                        │
-                    ┌──────────────────┴──────────────────────┐
-                    │          amazon.Store                   │
-                    │                                         │
-                    │  TVSS API ←→ tvss.amazon.com            │
-                    │  Device auth ←→ api.amazon.com          │
-                    │                                         │
-                    │  US · UK · DE · JP · CA · AU            │
-                    └─────────────────────────────────────────┘
+              ┌────────────────────────┼────────────────────────┐
+              ▼                        ▼                        ▼
+        amazon.Store             rakuten.Store           facebook.Store
+   US·UK·DE·JP·CA·AU             rakuten.co.jp            read-only
 ```
 
 Providers self-register via `init()` and a `shop.Register()` call. The resolution layer discovers them automatically — zero wiring:
@@ -727,6 +644,12 @@ To add a tracking provider, implement the interface and include it in the applic
 shop search "coffee" --store amazon.co.jp
 shop search "kaffee" --store amazon.de
 ```
+
+### Rakuten Ichiba
+
+| Store             | Domain          | Currency | Support      |
+| :---------------- | :-------------- | :------- | :----------- |
+| 🇯🇵 Rakuten Ichiba | `rakuten.co.jp` | JPY      | Full support |
 
 More providers coming. The `shop.Provider` interface is all you need to add one.
 
