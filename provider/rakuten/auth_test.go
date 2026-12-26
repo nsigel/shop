@@ -676,8 +676,9 @@ func TestOmniHelpers(t *testing.T) {
 }
 
 // TestOmniLiveLogin exercises Store.Login -> WhoAmI -> persisted SSO cookies
-// against live login.account.rakuten.com when a ChallengeProvider has been
-// registered via SetDefaultChallengeProvider and SHOP_RAKUTEN_LIVE=1,
+// against live login.account.rakuten.com with the built-in PoW provider
+// registered process-wide via SetDefaultChallengeProvider (the same
+// registration the shop CLI performs) and SHOP_RAKUTEN_LIVE=1,
 // SHOP_RAKUTEN_USERNAME, and SHOP_RAKUTEN_PASSWORD are set.
 func TestOmniLiveLogin(t *testing.T) {
 	if os.Getenv("SHOP_RAKUTEN_LIVE") != "1" {
@@ -688,9 +689,9 @@ func TestOmniLiveLogin(t *testing.T) {
 	if user == "" || pass == "" {
 		t.Skip("SHOP_RAKUTEN_USERNAME and SHOP_RAKUTEN_PASSWORD are required")
 	}
-	if getDefaultChallengeProvider() == nil {
-		t.Fatal("register a ChallengeProvider with SetDefaultChallengeProvider before running TestOmniLiveLogin")
-	}
+
+	SetDefaultChallengeProvider(NewPowChallengeProvider())
+	t.Cleanup(func() { SetDefaultChallengeProvider(nil) })
 
 	store, err := New(t.TempDir(), nil)
 	if err != nil {
