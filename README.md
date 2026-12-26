@@ -134,53 +134,17 @@ That's the full flow. Search to doorstep, never leaving the terminal.
 
 ## How It Works
 
-### Provider Architecture
+Each store is implemented as a self-contained **provider** that speaks the store's native APIs over direct HTTP and normalizes responses into one JSON schema.
 
-Each store is implemented as a **provider** that reverse-engineers the store's public APIs. Providers normalize their upstream responses into a common JSON interface.
-
-### Amazon Provider
-
-The Amazon provider speaks **TVSS** (TV Shopping Service) — the internal API behind Amazon's Fire TV Shopping app at `tvss.amazon.com`.
-
-```
-┌──────────┐     device-code auth     ┌──────────────────┐
-│          │ ◄──────────────────────► │  Amazon Auth API │
-│   shop   │                          └──────────────────┘
-│   CLI    │     TVSS JSON API        ┌──────────────────┐
-│          │ ◄──────────────────────► │  tvss.amazon.com │
-└──────────┘                          └──────────────────┘
-```
-
-**Authentication** uses Amazon's device-code pairing flow — the same mechanism Fire TV uses. You get a code, enter it at `amazon.com/code`, and the CLI registers as a device on your account. No passwords ever touch the CLI.
-
-**Product data** comes from TVSS endpoints that return richly typed JSON — prices in minor units, structured variant dimensions, review distributions, full merchant info, and availability details.
-
-**Search** uses Amazon's mobile search for ASIN discovery and ranking, then enriches results through TVSS for structured data.
-
-### Rakuten Ichiba Provider
-
-The Rakuten Ichiba provider talks directly to Rakuten's Mobile BFF (`app-ichiba-gateway.rakuten.co.jp` / `mobileapp-gateway.rakuten.co.jp`) and web cart/checkout endpoints (`(direct|ui-api|sp).step.rakuten.co.jp`) over a browser-impersonating `mimic` transport.
-
-```
-┌──────────┐     direct HTTP auth        ┌─────────────────────────────┐
-│          │ ◄─────────────────────────► │  login.account.rakuten.com  │
-│          │                             └─────────────────────────────┘
-│   shop   │      Mobile BFF (JSON)      ┌─────────────────────────────┐
-│   CLI    │ ◄─────────────────────────► │  app-ichiba / mobileapp BFF │
-│          │                             └─────────────────────────────┘
-│          │  Cart & Checkout Web APIs   ┌─────────────────────────────┐
-│          │ ◄─────────────────────────► │  (direct|ui-api|sp).step... │
-└──────────┘                             └─────────────────────────────┘
-```
-
-**Authentication** uses direct `username=` + `password=` login over HTTP. Catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) work without login; account, cart, and checkout require `shop login rakuten`.
+- **Amazon** — device-code pairing (no passwords stored) with full catalog, cart, and checkout across 6 regions.
+- **Rakuten Ichiba** — anonymous catalog reads; password login for account, cart, and checkout on `rakuten.co.jp`.
+- **Facebook Marketplace** — anonymous, read-only local search and listing details.
 
 ### The approach
 
-- **No API keys** — stores don't offer public product APIs. We don't need them.
-- **Structured output** — API and HTML responses are normalized into JSON for scripts and agents.
-- **Direct HTTP** — every catalog, auth, cart, and checkout call uses direct HTTP requests with zero browser automation.
-- **Native auth** — authenticated as a real device on your account, per-provider.
+- **No API keys** — no developer credentials or third-party scraping services required.
+- **Structured output** — consistent JSON across stores, or `--text` for human-readable output.
+- **Direct HTTP** — fast, single-binary requests with native per-store auth.
 
 ---
 
@@ -194,7 +158,7 @@ shop logout <store>      # Revoke credentials and clear tokens
 shop whoami              # Check current auth state
 ```
 
-Auth is provider-specific — each store uses its native auth mechanism (device code, OAuth, etc.). Run `login` twice: first call returns a challenge, second call (after completing it) finishes auth. State persists in `~/.config/shop/auth/` with `0600` permissions.
+Auth is per-store and saved in `~/.config/shop/auth/` with `0600` permissions. Amazon uses a two-step device code flow (`shop login amazon` twice); Rakuten takes `username=<email> password=<pass>`.
 
 ### Search
 
@@ -267,8 +231,8 @@ shop product 2643088989483257 --store facebook
 Full shopping support for `rakuten.co.jp` (`--store rakuten` or `rakuten.co.jp`) with whole-JPY pricing.
 
 - **Auth**: `shop login rakuten username=<email> password=<pass>`. Catalog reads work without login.
-- **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `filters`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, and `brand_tags`. Page size defaults to `30` (max `60`); max page `1000`; `--cursor` returns `not_supported`.
-- **Reviews**: `--sort recent|helpful|rating` (max `--page-size 30`, max `--page 100`).
+- **Search**: supports `--filter` keys `free_shipping`, `out_of_stock`, `super_deal`, `shop_id`/`shop_code`, `region`, `condition`, `excluded_keyword`, `tags`, `brand_tags`, and `filters`.
+- **Reviews**: `--sort recent|helpful|rating`.
 - **Checkout**: uses account defaults automatically; override `--address`, `--payment`, `--shipping`, or `--coupon` with IDs returned by `addresses`, `payments`, and `checkout`. `addresses` and `payments` require an item in the cart. 3DS2 challenges return `store_error` with `details.requires3DS` and `details.redirectUrl`.
 
 ```bash
@@ -395,7 +359,7 @@ shop track refresh <tracking-number>  # Refresh one saved shipment
 shop track remove <tracking-number>
 ```
 
-- Supports USPS (via Stamps), UPS, 12- or 15-digit FedEx, GOFO US (`GFUS` + 14 digits), and Yanwen Express (`YWE` + 14 digits). Unsupported formats return `not_supported`.
+- Supports USPS, UPS, 12- or 15-digit FedEx, GOFO US (`GFUS` + 14 digits), and Yanwen Express (`YWE` + 14 digits). Unsupported formats return `not_supported`.
 - `track <number>` looks up scans without saving. `add` saves local metadata only (duplicates return `invalid_input`). `remove` is idempotent.
 - `list` and batch `refresh` default to undelivered shipments plus deliveries dated today; use `--all` or `--delivered-since YYYY-MM-DD` to widen the filter.
 - `refresh` returns `{total, refreshed, failed, shipments}`. Failed entries retain their previous snapshot with `refreshed: false` and an `error` object, exiting `51` on partial failure. `--timeout` applies to the whole batch; `--store` is ignored.
@@ -431,63 +395,15 @@ shop capabilities                     # What the store supports
 
 ## Output Format
 
-Data commands output **JSON to stdout by default**: pretty-printed when interactive,
-compact when piped. Override with `--json` or `--pretty`. Existing JSON fields,
-exit codes, and saved state are unchanged.
-
-Use `--text` for plain, human-readable output. It works even when redirected. Set an environment default in your shell:
-
-```bash
-export SHOP_OUTPUT=text
-```
-
-`SHOP_OUTPUT` accepts `text`, `json` (compact), or `pretty` (indented JSON).
-Precedence is explicit output flags, then `SHOP_OUTPUT`, then saved JSON
-formatting preferences. For example, `shop track list --json` still emits JSON
-when `SHOP_OUTPUT=text`. An explicit false flag such as `--text=false` disables
-the environment/config output default for that invocation. Unset or empty
-`SHOP_OUTPUT` keeps the existing behavior; invalid values are rejected unless
-an explicit output flag overrides them. Help, completion,
-and `shop skill` keep their native output.
+Data commands output **JSON to stdout by default** (pretty-printed when interactive, compact when piped). Override with `--json`, `--pretty`, or `--text`, or set `SHOP_OUTPUT=text|json|pretty` (explicit flags take precedence).
 
 ```bash
 shop search "coffee" --text
-shop product <product-id> --text
-shop cart view --text
-shop track list --text
-shop track refresh --text
-```
-
-Text views show product IDs and links, prices with currency codes, pagination
-hints, checkout totals and warnings, and shipment estimates separately from scan
-times. Failed refreshes identify the previous saved data as not refreshed.
-Empty collections are explicit. No colors, terminal control sequences, or
-terminal-width-dependent layouts are emitted.
-
-For example, a saved shipment with no scans yet:
-
-```text
-Saved shipments (1)
-
-Desk equipment
-  Tracking: <tracking-number>
-  Merchant: Example Store
-  Status: Not refreshed yet
-```
-
-Text is a display format, not a stable scripting interface. Use JSON for all
-fields, including provider-specific attributes, and for parsing.
-
-```bash
-# Pretty in terminal
-shop search "coffee"
-
-# Compact for piping (auto-detected)
 shop search "coffee" | jq '.products[] | {title, price}'
-
-# Force compact
 shop search "coffee" --json
 ```
+
+`--text` is a plain human-readable view; use JSON for scripting.
 
 ### Money
 
@@ -590,14 +506,10 @@ Also accepts raw domains (`amazon.co.uk`, `amazon.de`), `SHOP_STORE` env var, or
                     │  PlaceOrder · Addresses · Payments      │
                     └──────────────────┬──────────────────────┘
                                        │
-                    ┌──────────────────┴──────────────────────┐
-                    │          amazon.Store                   │
-                    │                                         │
-                    │  TVSS API ←→ tvss.amazon.com            │
-                    │  Device auth ←→ api.amazon.com          │
-                    │                                         │
-                    │  US · UK · DE · JP · CA · AU            │
-                    └─────────────────────────────────────────┘
+              ┌────────────────────────┼────────────────────────┐
+              ▼                        ▼                        ▼
+        amazon.Store             rakuten.Store           facebook.Store
+   US·UK·DE·JP·CA·AU             rakuten.co.jp            read-only
 ```
 
 Providers self-register via `init()` and a `shop.Register()` call. The resolution layer discovers them automatically — zero wiring:
