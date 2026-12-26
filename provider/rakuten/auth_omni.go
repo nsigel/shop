@@ -121,8 +121,8 @@ func (s *Store) newChallengeSession(ctx context.Context, trackingID, lang string
 
 type defaultChallengeSession struct{}
 
-func (defaultChallengeSession) Rat() json.RawMessage             { return nil }
-func (defaultChallengeSession) Bio() json.RawMessage             { return nil }
+func (defaultChallengeSession) Rat() json.RawMessage                 { return nil }
+func (defaultChallengeSession) Bio() json.RawMessage                 { return nil }
 func (defaultChallengeSession) TelemetryPush(string) json.RawMessage { return nil }
 
 func (defaultChallengeSession) Solve(_ context.Context, ch Challenge) (string, error) {
@@ -207,13 +207,6 @@ type omniGCResponse struct {
 	CData string `json:"cdata"`
 	MData string `json:"mdata,omitempty"`
 	Token string `json:"token,omitempty"`
-}
-
-type omniCDataEnvelope struct {
-	Result struct {
-		CID   string `json:"cid"`
-		CType int    `json:"ctype"`
-	} `json:"result"`
 }
 
 type omniLoginStartRequest struct {
@@ -507,7 +500,10 @@ func (o *omniSession) solveStepChallenge(ctx context.Context, solver ChallengeSe
 		return Challenge{}, "", err
 	}
 
-	var cdata omniCDataEnvelope
+	// Live /util/gc responses wrap the challenge descriptor as
+	// {"status":200,"body":{"status":"OK","result":{"cid":...,"ctype":...}}},
+	// the shape challengeCData was verified against from real traffic.
+	var cdata challengeCData
 	if strings.TrimSpace(gcResp.CData) != "" {
 		_ = json.Unmarshal([]byte(gcResp.CData), &cdata)
 	}
@@ -520,8 +516,8 @@ func (o *omniSession) solveStepChallenge(ctx context.Context, solver ChallengeSe
 		CData:      gcResp.CData,
 		MData:      gcResp.MData,
 		Token:      gcResp.Token,
-		CType:      cdata.Result.CType,
-		CID:        cdata.Result.CID,
+		CType:      cdata.Body.Result.CType,
+		CID:        cdata.Body.Result.CID,
 	}
 	cres, err := solver.Solve(ctx, ch)
 	if err != nil {
