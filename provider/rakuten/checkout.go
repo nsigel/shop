@@ -37,6 +37,7 @@ var (
 		"14": {"convenience_store", "Lawson / Japan Post ATM"},
 		"17": {"paypal", "PayPal"},
 		"19": {"pay_easy", "Pay-easy"},
+		"21": {"pay_after_delivery", "Pay After Delivery"},
 	}
 )
 
