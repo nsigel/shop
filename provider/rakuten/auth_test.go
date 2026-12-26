@@ -606,3 +606,30 @@ func TestWhoAmIAndLogout(t *testing.T) {
 	}
 	assertRemoved()
 }
+
+func TestParseLoginCredsPasswordFlow(t *testing.T) {
+	valid := map[string]string{"username": "user@example.com", "password": "hunter2"}
+	creds, err := parseLoginCreds(valid)
+	if err != nil {
+		t.Fatalf("parseLoginCreds: %v", err)
+	}
+	if !creds.hasPasswordCreds() || creds.username != "user@example.com" || creds.password != "hunter2" {
+		t.Fatalf("parsed creds = %+v", creds)
+	}
+
+	invalid := []map[string]string{
+		{"username": "user@example.com"},
+		{"password": "hunter2"},
+		{"username": "u@example.com", "password": "p", "browser": "true"},
+		{"username": "u@example.com", "password": "p", "callback": "https://x"},
+		{"username": "u@example.com", "password": "p", "code": "abc"},
+		{"username": "u@example.com", "password": "p", "force": "true"},
+		{"username": "u@example.com", "password": "p", "checkout_callback": "https://x"},
+		{"user": "u@example.com", "password": "p"},
+	}
+	for _, creds := range invalid {
+		if _, err := parseLoginCreds(creds); err == nil {
+			t.Errorf("parseLoginCreds(%v) unexpectedly succeeded", creds)
+		}
+	}
+}
