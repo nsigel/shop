@@ -8,9 +8,11 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/saucesteals/shop"
 )
@@ -504,4 +506,82 @@ func TestOffersBehavior(t *testing.T) {
 			t.Fatalf("zero-search fallback: err=%v res=%+v", err, rZero)
 		}
 	})
+}
+
+func TestLiveCatalogSmoke(t *testing.T) {
+	if os.Getenv("SHOP_RAKUTEN_LIVE") != "1" {
+		t.Skip("set SHOP_RAKUTEN_LIVE=1 to run live Rakuten catalog smoke test")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	s, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+
+	sr, err := s.Search(ctx, &shop.SearchQuery{
+		Query:    "ソニー WH-1000XM5",
+		Sort:     shop.SortBestSeller,
+		PageSize: 5,
+	})
+	if err != nil {
+		t.Fatalf("Search() error: %v", err)
+	}
+	if len(sr.Products) == 0 {
+		t.Fatal("Search() returned 0 products")
+	}
+
+	target := sr.Products[0]
+	for _, p := range sr.Products {
+		if !p.Sponsored && p.Rating != nil && p.Rating.Count > 0 {
+			target = p
+			break
+		}
+	}
+	if target.ID == "" || target.Title == "" {
+		t.Fatalf("Search()[0] incomplete: %+v", target)
+	}
+	t.Logf("selected product %s: %s", target.ID, target.Title)
+
+	prod, err := s.Product(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("Product(%s) error: %v", target.ID, err)
+	}
+	if prod.ID != target.ID || prod.Title == "" || prod.Price == nil || prod.Price.Amount <= 0 || prod.Price.Currency != currencyJPY || len(prod.Images) == 0 {
+		t.Fatalf("Product(%s) incomplete: id=%q title=%q price=%+v imgs=%d", target.ID, prod.ID, prod.Title, prod.Price, len(prod.Images))
+	}
+
+	vr, err := s.Variants(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("Variants(%s) error: %v", target.ID, err)
+	}
+	if vr.ParentID != target.ID || len(vr.Combinations) == 0 {
+		t.Fatalf("Variants(%s) = (parent=%q combos=%d)", target.ID, vr.ParentID, len(vr.Combinations))
+	}
+
+	revs, err := s.Reviews(ctx, target.ID, &shop.ReviewsQuery{Page: 1, PageSize: 5})
+	if err != nil {
+		t.Fatalf("Reviews(%s) error: %v", target.ID, err)
+	}
+	if len(revs.Reviews) == 0 || revs.Rating.Count == 0 {
+		t.Fatalf("Reviews(%s) empty: count=%d len=%d", target.ID, revs.Rating.Count, len(revs.Reviews))
+	}
+	if revs.Reviews[0].ID == "" || revs.Reviews[0].Rating < 1 || revs.Reviews[0].Rating > 5 {
+		t.Fatalf("Reviews(%s)[0] invalid: %+v", target.ID, revs.Reviews[0])
+	}
+
+	offers, err := s.Offers(ctx, target.ID, &shop.OffersQuery{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("Offers(%s) error: %v", target.ID, err)
+	}
+	if len(offers.Offers) == 0 {
+		t.Fatalf("Offers(%s) returned 0 offers", target.ID)
+	}
+	if o0 := offers.Offers[0]; o0.ID == "" || o0.Price.Amount <= 0 || o0.Price.Currency != currencyJPY || o0.Seller.ID == "" {
+		t.Fatalf("Offers(%s)[0] invalid: %+v", target.ID, o0)
+	}
+	t.Logf("live smoke passed: product=%s price=¥%d combos=%d reviews=%d offers=%d",
+		prod.ID, prod.Price.Amount, len(vr.Combinations), len(revs.Reviews), len(offers.Offers))
 }

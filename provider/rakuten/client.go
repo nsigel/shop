@@ -21,8 +21,8 @@ const (
 	riamScope          = "openid ichiba_mobile_app"
 	riamProfile        = "riam-2025"
 	idSDKUserAgent     = "idsdk5.0.0-e0be755/ichiba_android_long"
-	ichibaAppUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36 IchibaApp-jp.co.rakuten.android/15.2.0"
-	webUserAgent       = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
+	ichibaAppUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + mimicChromeVersion + " Mobile Safari/537.36 IchibaApp-jp.co.rakuten.android/15.2.0"
+	webUserAgent       = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + mimicChromeVersion + " Mobile Safari/537.36"
 
 	maxErrorBodyLen = 256
 	maxResponseSize = 16 << 20
@@ -30,7 +30,6 @@ const (
 
 type bffCommon struct {
 	Include []string       `json:"include,omitempty"`
-	Exclude []string       `json:"exclude,omitempty"`
 	Params  map[string]any `json:"params,omitzero"`
 }
 
@@ -44,8 +43,7 @@ type bffEnvelopeRequest struct {
 }
 
 type bffEnvelopeResponse struct {
-	Status string                        `json:"status"`
-	Body   map[string]bffFeatureResponse `json:"body"`
+	Body map[string]bffFeatureResponse `json:"body"`
 }
 
 type bffFeatureResponse struct {
@@ -164,8 +162,8 @@ func decodeBFFFeature(envelope *bffEnvelopeResponse, featureKey string, authed b
 	}
 
 	if dest != nil {
-		trimmed := bytes.TrimSpace(feature.Data)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed, ok := trimJSONValue(feature.Data)
+		if !ok {
 			return shop.Errorf(shop.ErrStoreError, "rakuten bff feature %q returned empty data", featureKey)
 		}
 		if err := json.Unmarshal(trimmed, dest); err != nil {
@@ -174,6 +172,17 @@ func decodeBFFFeature(envelope *bffEnvelopeResponse, featureKey string, authed b
 	}
 
 	return nil
+}
+
+// trimJSONValue trims whitespace from raw and reports whether it contains a
+// non-empty, non-null JSON value.
+func trimJSONValue(raw json.RawMessage) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+
+	return trimmed, true
 }
 
 func readResponseBody(resp *http.Response, label string) ([]byte, error) {

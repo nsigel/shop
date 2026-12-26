@@ -44,21 +44,17 @@ type itemInfoData struct {
 		} `json:"standard,omitempty"`
 	} `json:"displayPoint,omitempty"`
 	DefaultShipping *struct {
-		Standard *itemShippingSummary `json:"standard,omitempty"`
+		Standard *struct {
+			IsFreeShipping bool   `json:"isFreeShipping"`
+			Fee            string `json:"fee,omitempty"`
+		} `json:"standard,omitempty"`
 	} `json:"defaultShipping,omitempty"`
-	Review           *itemReviewSummary    `json:"review,omitempty"`
+	Review *struct {
+		Average float64 `json:"average"`
+		Count   int     `json:"count"`
+	} `json:"review,omitempty"`
 	VariantSelectors []itemVariantSelector `json:"variantSelectors,omitempty"`
 	Variants         []itemVariant         `json:"variants,omitempty"`
-}
-
-type itemShippingSummary struct {
-	IsFreeShipping bool   `json:"isFreeShipping"`
-	Fee            string `json:"fee,omitempty"`
-}
-
-type itemReviewSummary struct {
-	Average float64 `json:"average"`
-	Count   int     `json:"count"`
 }
 
 type itemVariantSelector struct {
@@ -685,6 +681,7 @@ func stripHTML(raw string) string {
 	}
 
 	var b strings.Builder
+	b.Grow(min(len(raw), 4096))
 	tokens := html.NewTokenizer(strings.NewReader(raw))
 	skipDepth := 0
 
@@ -700,8 +697,7 @@ func stripHTML(raw string) string {
 		switch tt {
 		case html.StartTagToken, html.EndTagToken, html.SelfClosingTagToken:
 			nameBytes, _ := tokens.TagName()
-			tag := string(nameBytes)
-			switch tag {
+			switch string(nameBytes) {
 			case "script", "style", "noscript":
 				switch tt {
 				case html.StartTagToken:
@@ -730,7 +726,7 @@ func stripHTML(raw string) string {
 
 	var lines []string
 	blankPending := false
-	for line := range strings.SplitSeq(strings.ReplaceAll(b.String(), "\r\n", "\n"), "\n") {
+	for line := range strings.SplitSeq(b.String(), "\n") {
 		cleaned := strings.Join(strings.Fields(line), " ")
 		if cleaned == "" {
 			if len(lines) > 0 {

@@ -1,11 +1,9 @@
 package rakuten
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -112,6 +110,10 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 		return nil, err
 	}
 
+	// Rakuten's review/list/v3 BFF does not expose a native per-review ID, so
+	// synthesize a stable positional key per product.
+	idPrefix := formatItemID(ref.ShopID, ref.ItemID, "") + ":"
+	baseIndex := (page-1)*hits + 1
 	reviews := make([]shop.Review, 0, len(data.Reviews))
 	for i, r := range data.Reviews {
 		var imgs []shop.Image
@@ -125,20 +127,21 @@ func (s *Store) Reviews(ctx context.Context, productID string, opts *shop.Review
 		}
 
 		var attrs map[string]any
-		setAttr := func(k, raw string) {
-			if v := strings.TrimSpace(raw); v != "" {
+		for _, kv := range [3][2]string{
+			{"variantInfo", r.VariantInfo},
+			{"shopReply", r.ShopReply},
+			{"ageDisplay", r.AgeDisplay},
+		} {
+			if v := strings.TrimSpace(kv[1]); v != "" {
 				if attrs == nil {
-					attrs = make(map[string]any)
+					attrs = make(map[string]any, 3)
 				}
-				attrs[k] = v
+				attrs[kv[0]] = v
 			}
 		}
-		setAttr("variantInfo", r.VariantInfo)
-		setAttr("shopReply", r.ShopReply)
-		setAttr("ageDisplay", r.AgeDisplay)
 
 		reviews = append(reviews, shop.Review{
-			ID:         fmt.Sprintf("%d:%d:%d", ref.ShopID, ref.ItemID, (page-1)*hits+i+1),
+			ID:         idPrefix + strconv.Itoa(baseIndex+i),
 			Author:     strings.TrimSpace(r.Nickname),
 			Title:      strings.TrimSpace(r.Theme),
 			Body:       strings.TrimSpace(r.Body),
@@ -218,8 +221,8 @@ func buildReviewRating(summary reviewListSummary) shop.Rating {
 }
 
 func parseUserEvaluation(raw json.RawMessage) int {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	trimmed, ok := trimJSONValue(raw)
+	if !ok {
 		return 0
 	}
 

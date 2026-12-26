@@ -75,14 +75,22 @@ func (s *Store) Offers(ctx context.Context, productID string, opts *shop.OffersQ
 				itemID    int64
 				variantID string
 			}
-			type offerEntry struct {
-				key       offerKey
-				offer     shop.Offer
+			type seenOffer struct {
+				idx       int
 				sponsored bool
 			}
 
-			entries := make([]offerEntry, 0, min(len(searchMod.Items), pageSize))
-			indexByKey := make(map[offerKey]int, len(searchMod.Items))
+			var selectedSkuID string
+			if selected != nil {
+				selectedSkuID = selected.SkuID
+			}
+			targetVariantID := cmp.Or(ref.VariantID, selectedSkuID)
+
+			capHint := min(len(searchMod.Items), pageSize)
+			offers := make([]shop.Offer, 0, capHint)
+			seen := make(map[offerKey]seenOffer, capHint)
+			buyBoxIdx := -1
+			exactFound := false
 
 			for _, item := range searchMod.Items {
 				if item.Price <= 0 {
@@ -104,38 +112,27 @@ func (s *Store) Offers(ctx context.Context, productID string, opts *shop.OffersQ
 					itemID:    itemID,
 					variantID: item.VariantID,
 				}
-				if idx, exists := indexByKey[key]; exists {
-					if entries[idx].sponsored && !sponsored {
-						entries[idx] = offerEntry{key: key, offer: offer, sponsored: false}
+				if prev, exists := seen[key]; exists {
+					if prev.sponsored && !sponsored {
+						offers[prev.idx] = offer
+						seen[key] = seenOffer{idx: prev.idx}
 					}
 					continue
 				}
-				if len(entries) >= pageSize {
+				if len(offers) >= pageSize {
 					continue
 				}
-				indexByKey[key] = len(entries)
-				entries = append(entries, offerEntry{key: key, offer: offer, sponsored: sponsored})
-			}
+				idx := len(offers)
+				seen[key] = seenOffer{idx: idx, sponsored: sponsored}
+				offers = append(offers, offer)
 
-			var selectedSkuID string
-			if selected != nil {
-				selectedSkuID = selected.SkuID
-			}
-			targetVariantID := cmp.Or(ref.VariantID, selectedSkuID)
-
-			offers := make([]shop.Offer, len(entries))
-			buyBoxIdx := -1
-			exactFound := false
-			for i, e := range entries {
-				offers[i] = e.offer
-				if exactFound || e.key.shopID != ref.ShopID || e.key.itemID != ref.ItemID {
-					continue
-				}
-				if targetVariantID != "" && e.key.variantID == targetVariantID {
-					buyBoxIdx = i
-					exactFound = true
-				} else if buyBoxIdx < 0 {
-					buyBoxIdx = i
+				if !exactFound && shopID == ref.ShopID && itemID == ref.ItemID {
+					if targetVariantID != "" && item.VariantID == targetVariantID {
+						buyBoxIdx = idx
+						exactFound = true
+					} else if buyBoxIdx < 0 {
+						buyBoxIdx = idx
+					}
 				}
 			}
 			if buyBoxIdx >= 0 {
