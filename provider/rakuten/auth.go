@@ -147,6 +147,9 @@ func (s *Store) Login(ctx context.Context, creds map[string]string) (*shop.Login
 	}
 
 	if parsed.hasPasswordCreds() {
+		if s.hasChallengeProvider() {
+			return s.loginWithOmni(ctx, parsed.username, parsed.password)
+		}
 		return s.loginWithPassword(ctx, parsed.username, parsed.password)
 	}
 

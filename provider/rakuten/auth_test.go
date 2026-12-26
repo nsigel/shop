@@ -633,3 +633,91 @@ func TestParseLoginCredsPasswordFlow(t *testing.T) {
 		}
 	}
 }
+
+func TestOmniHelpers(t *testing.T) {
+	// Callback URL validation & payload extraction.
+	if !isOAuthCallbackURL(redirectURI+"?code=abc&state=xyz") || !isOAuthCallbackURL(redirectURI+"?error=access_denied") {
+		t.Error("expected valid OAuth callback URLs to match")
+	}
+	for _, bad := range []string{redirectURI, redirectURI + "-evil?code=1", "https://example.com/?code=1&state=2", redirectURI + "?state=only"} {
+		if isOAuthCallbackURL(bad) {
+			t.Errorf("isOAuthCallbackURL(%q) = true, want false", bad)
+		}
+	}
+	if got := extractCallbackFromOmniPayload(json.RawMessage(`["code=c1","state=s1"]`)); got != redirectURI+"?code=c1&state=s1" {
+		t.Errorf("array payload callback = %q", got)
+	}
+	if got := extractCallbackFromOmniPayload(json.RawMessage(`{"code":"c2","state":"s2"}`)); got != redirectURI+"?code=c2&state=s2" {
+		t.Errorf("object payload callback = %q", got)
+	}
+
+	// JSON wire serialization preserves exact HTML chars & captured empty-string vs null fields.
+	raw, err := marshalOmniJSON(omniLoginStartRequest{
+		UserID:           "a&b<c>",
+		AuthorizeRequest: buildOmniAuthorizeRequest("ch", "st"),
+	})
+	if err != nil {
+		t.Fatalf("marshalOmniJSON: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"user_id":"a&b<c>"`, `"type":null`, `"linkage_token":""`, `"nonce":""`, `"r10_required_claims":""`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("serialized start request missing %s: %s", want, s)
+		}
+	}
+
+	// Default challenge session passes ctype=0 and refuses ctype=127 cleanly.
+	var def defaultChallengeSession
+	if cres, err := def.Solve(context.Background(), Challenge{CType: 0}); err != nil || cres != "" {
+		t.Fatalf("default Solve(ctype=0) = (%q, %v)", cres, err)
+	}
+	_, err = def.Solve(context.Background(), Challenge{CType: 127, PageType: omniPageLoginStart, Token: "@St.ott-v3.x"})
+	assertShopErrorCode(t, err, shop.ErrAuthFailed)
+}
+
+// TestOmniLiveLogin exercises Store.Login -> WhoAmI -> persisted SSO cookies
+// against live login.account.rakuten.com when a ChallengeProvider has been
+// registered via SetDefaultChallengeProvider and SHOP_RAKUTEN_LIVE=1,
+// SHOP_RAKUTEN_USERNAME, and SHOP_RAKUTEN_PASSWORD are set.
+func TestOmniLiveLogin(t *testing.T) {
+	if os.Getenv("SHOP_RAKUTEN_LIVE") != "1" {
+		t.Skip("set SHOP_RAKUTEN_LIVE=1 with SHOP_RAKUTEN_USERNAME and SHOP_RAKUTEN_PASSWORD to run live Omni login")
+	}
+	user := strings.TrimSpace(os.Getenv("SHOP_RAKUTEN_USERNAME"))
+	pass := strings.TrimSpace(os.Getenv("SHOP_RAKUTEN_PASSWORD"))
+	if user == "" || pass == "" {
+		t.Skip("SHOP_RAKUTEN_USERNAME and SHOP_RAKUTEN_PASSWORD are required")
+	}
+	if getDefaultChallengeProvider() == nil {
+		t.Fatal("register a ChallengeProvider with SetDefaultChallengeProvider before running TestOmniLiveLogin")
+	}
+
+	store, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := store.Login(ctx, map[string]string{"username": user, "password": pass})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if !res.Authenticated {
+		t.Fatalf("expected Authenticated=true, got %+v", res)
+	}
+
+	info, err := store.WhoAmI(ctx)
+	if err != nil {
+		t.Fatalf("WhoAmI: %v", err)
+	}
+	auth, err := store.loadAuthenticatedAuth()
+	if err != nil {
+		t.Fatalf("loadAuthenticatedAuth: %v", err)
+	}
+	t.Logf("authenticated account=%q email=%q ssoCookies=%d", info.AccountName, info.Email, len(auth.SSOCookies))
+	if !auth.hasSSOCookies(time.Now()) {
+		t.Error("expected OSSO/OSAT SSO cookies to be persisted for silent checkout SSO")
+	}
+}
