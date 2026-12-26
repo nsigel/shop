@@ -33,15 +33,12 @@ shop login amazon
 Rakuten Ichiba (`--store rakuten` / `rakuten.co.jp`): catalog reads (`search`, `product`, `variants`, `reviews`, `offers`) need no login; account/cart/checkout commands use Rakuten's RIAM OAuth 2.0 PKCE + DPoP flow:
 
 ```bash
-# Desktop (recommended — launches Chromium directly to Rakuten, captures the redirect automatically, and closes the window):
-shop login rakuten browser=true
+# Pure-HTTP password login (recommended — solves Rakuten's r10-challenger PoW in-process, persists SSO cookies for silent checkout):
+shop login rakuten username='<email>' password='<password>'
 
-# Non-interactive / headless — returns OAuth challenge URL, then complete with callback URL:
+# Manual / 2FA OAuth challenge — returns OAuth PKCE URL, then complete with the redirect URL:
 shop login rakuten
 shop login rakuten callback='<redirect-url>'
-
-# Fully headless password login — solves Rakuten's r10-challenger PoW bot protection in-process (no browser; 2FA accounts fall back to the flows above):
-shop login rakuten username='<email>' password='<password>'
 
 # Re-authenticate an expired session:
 shop login rakuten force=true
@@ -173,7 +170,7 @@ shop checkout --address <id> --payment <id> --shipping <id> --coupon <code>
 
 Returns checkoutId, items, subtotal, shipping, tax, discount, total, shippingAddress, paymentMethod, shippingOptions, estimatedDelivery, warnings. **Does NOT place the order.**
 
-Rakuten Ichiba flags: `--payment` takes `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven); `--shipping` takes `<methodId>:<carrierId>` from `.shippingOptions[].id`; `--coupon` takes codes from `.attributes.availableCoupons`.
+Rakuten Ichiba flags: `--payment` takes `card:<cardId>` or `method:<paymentId>` (e.g., `method:9` bank transfer, `method:13` 7-Eleven); `--shipping` takes `<methodId>:<carrierId>` from `.shippingOptions[].id` (or `<shopId>:<methodId>:<carrierId>` for multi-shop carts); `--coupon` takes codes from `.attributes.availableCoupons`.
 
 ### Place Order
 
@@ -371,6 +368,5 @@ Show 2–3 reviews max by default, top helpful first.
 - `order place` is **irreversible** — real charge, no undo.
 - `addresses` and `payments` require at least one item in the cart (Amazon and Rakuten Ichiba).
 - `cart clear` empties the live store cart (not merely local state; Rakuten buy-later items stay intact) — confirm before clearing an existing cart.
-- Amazon `offers` returns only the buy-box offer; other providers (e.g. Rakuten Ichiba) return multiple offers.
 - `checkout` returns a `checkoutId` tied to cart state — if anything changes, re-checkout.
 - Facebook Marketplace is read-only. Search requires paired `--filter latitude=` and `--filter longitude=`; city-slug lookup is not supported. Product details still read HTML.
