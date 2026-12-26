@@ -16,7 +16,7 @@ func (c *CLI) newOrderCmd() *cobra.Command {
 func (c *CLI) newOrderPlaceCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "place <checkout-id>",
-		Short: "Place the order (point of no return)",
+		Short: "Place an order",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, cancel, s, err := c.resolveStore(cmd)

@@ -182,7 +182,7 @@ func TestSkillIncludesRakutenGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shop skill: %v", err)
 	}
-	for _, anchor := range []string{"rakuten.co.jp", "checkout_callback", "JPY", "<shopId>:<itemId>"} {
+	for _, anchor := range []string{"rakuten.co.jp", "checkout_callback", "JPY", "username="} {
 		if !strings.Contains(out, anchor) {
 			t.Errorf("shop skill output missing %q", anchor)
 		}

@@ -665,8 +665,8 @@ func (s *powChallengeSession) solve(ctx context.Context, ch omniChallenge) (stri
 	if !isPowCType(ch.CType) {
 		return "", shop.Errorf(
 			shop.ErrAuthFailed,
-			"rakuten r10-challenger issued %s challenge (ctype=%d) for %s; the PoW solver only answers EMPTY and POW challenges (use OAuth callback login)",
-			omniChallengeTypeName(ch.CType), ch.CType, ch.PageType,
+			"rakuten login requires interactive %s verification; run 'shop login rakuten' and complete with callback=<url>",
+			omniChallengeTypeName(ch.CType),
 		).WithDetails(map[string]any{
 			"ctype":         ch.CType,
 			"challengeType": omniChallengeTypeName(ch.CType),

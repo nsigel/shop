@@ -684,7 +684,7 @@ func mapOmniLoginError(apiErr *omniAPIError) *shop.Error {
 	case "invalid_credentials", "wrong_password", "password_incorrect", "user_not_found", "invalid_user":
 		return shop.Errorf(shop.ErrAuthFailed, "rakuten rejected login credentials (%s)", code)
 	case "challenge_failed", "invalid_challenge", "challenge_expired":
-		return shop.Errorf(shop.ErrAuthFailed, "rakuten rejected r10-challenger verification (%s)", code)
+		return shop.Errorf(shop.ErrAuthFailed, "rakuten rejected login verification (%s)", code)
 	case "too_many_attempts", "rate_limited", "locked":
 		return shop.Errorf(shop.ErrRateLimited, "rakuten rate limited login (%s)", code)
 	}

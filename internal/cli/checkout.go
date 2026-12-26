@@ -16,7 +16,7 @@ func (c *CLI) newCheckoutCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "checkout",
-		Short: "Preview the order (does NOT place it)",
+		Short: "Preview checkout",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel, s, err := c.resolveStore(cmd)

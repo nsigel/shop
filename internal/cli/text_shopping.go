@@ -160,7 +160,7 @@ func (o *textOutput) cartItems(items []shop.CartEntry) {
 }
 
 func (o *textOutput) checkout(result *shop.CheckoutResult) {
-	o.line("Checkout preview - no order placed")
+	o.line("Checkout preview")
 	o.field("Checkout ID", result.CheckoutID)
 	if len(result.Items) == 0 {
 		o.field("Items", "Not provided by the checkout response")

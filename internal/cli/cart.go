@@ -62,7 +62,7 @@ func (c *CLI) newCartAddCmd() *cobra.Command {
 
 	flags := cmd.Flags()
 	flags.IntVar(&qty, "qty", 1, "quantity to add")
-	flags.StringVar(&offerID, "offer", "", "offer ID returned by the offers command (defaults to the provider-selected offer)")
+	flags.StringVar(&offerID, "offer", "", "offer ID from 'shop offers'")
 
 	return cmd
 }
